@@ -1,0 +1,2865 @@
+/**
+ * Advanced Autonomous Workflow AI Agent
+ * 
+ * A self-correcting, learning, planning agent that converts user prompts
+ * into fully working, error-free workflows with 100% functional accuracy.
+ * 
+ * Agent Types:
+ * - Goal-Based Agent: Works towards achieving USER_GOAL
+ * - Learning Agent: Learns from successful patterns and errors
+ * - Planning Agent: Breaks goals into sub-tasks and plans execution
+ * - Self-Healing Agent: Automatically fixes errors without human intervention
+ * - Memory-Driven Agent: Uses past experiences to improve decisions
+ */
+
+import { LLMMessage, LLMResponse, LLMOptions, LLMAdapter } from "./llm-adapter.ts";
+import { validateAndFixWorkflow } from "./workflow-validation.ts";
+
+export interface AgentMemory {
+  successfulPatterns: Array<{
+    pattern: string;
+    workflow: any;
+    timestamp: number;
+  }>;
+  errorFixes: Array<{
+    error: string;
+    fix: string;
+    timestamp: number;
+  }>;
+  nodeCombinations: Array<{
+    nodes: string[];
+    success: boolean;
+    timestamp: number;
+  }>;
+}
+
+export interface AgentState {
+  phase: 'understand' | 'planning' | 'construction' | 'validation' | 'healing' | 'verification' | 'learning';
+  iteration: number;
+  maxIterations: number;
+  goal: string;
+  userConfig?: Record<string, any>;
+  analysis?: any;
+  plan?: any;
+  workflow?: any;
+  errors: Array<{ type: string; message: string; fix: string }>;
+  memory: AgentMemory;
+}
+
+export interface AutonomousAgentConfig {
+  model?: string; // Ollama model name (defaults to qwen2.5:7b)
+  temperature?: number;
+  maxIterations?: number;
+  enableLearning?: boolean;
+  onProgress?: (progress: ProgressUpdate) => void;
+}
+
+export interface ProgressUpdate {
+  status: 'generating' | 'completed' | 'error';
+  estimated_time_seconds: number;
+  elapsed_time_seconds: number;
+  progress_percentage: number;
+  current_phase: string;
+}
+
+export interface AgentQuestion {
+  id: string;
+  text: string;
+  options: string[];
+}
+
+export interface AnalysisResult {
+  summary: string;
+  questions: AgentQuestion[];
+  clarifiedPromptPreview: string;
+  predictedStepCount: number;
+}
+
+export interface RefinementResult {
+  refinedPrompt: string;
+  requirements: Array<{
+    key: string;
+    label: string;
+    type: 'text' | 'url' | 'api_key' | 'credentials' | 'file';
+    description: string;
+  }>;
+}
+
+export class AutonomousWorkflowAgent {
+  private llm: LLMAdapter;
+  private config: Required<Omit<AutonomousAgentConfig, 'onProgress'>> & { 
+    onProgress?: (progress: ProgressUpdate) => void;
+  };
+  private state: AgentState;
+  private nodeKnowledge: string;
+  private startTime: number = 0;
+  private estimatedTime: number = 0;
+
+  constructor(config: AutonomousAgentConfig, nodeKnowledge: string) {
+    this.llm = new LLMAdapter();
+    this.config = {
+      model: config.model || 'qwen-7b', // Default Ollama model
+      temperature: config.temperature ?? 0.3,
+      maxIterations: config.maxIterations ?? 10,
+      enableLearning: config.enableLearning ?? false, // Default to false for speed
+      onProgress: config.onProgress,
+    };
+    this.nodeKnowledge = nodeKnowledge;
+    this.state = {
+      phase: 'understand',
+      iteration: 0,
+      maxIterations: this.config.maxIterations,
+      goal: '',
+      userConfig: {},
+      errors: [],
+      memory: {
+        successfulPatterns: [],
+        errorFixes: [],
+        nodeCombinations: [],
+      },
+    };
+  }
+
+  /**
+   * Estimate generation time based on prompt complexity
+   */
+  private estimateTime(userGoal: string): number {
+    const goalLower = userGoal.toLowerCase();
+    let baseTime = 15; // Base time in seconds
+
+    // Complexity factors
+    const hasSheets = goalLower.includes('google sheet') || goalLower.includes('sheets');
+    const hasDoc = goalLower.includes('google doc') || goalLower.includes('document');
+    const hasGmail = goalLower.includes('gmail') || goalLower.includes('email');
+    const hasSlack = goalLower.includes('slack');
+    const hasMultipleIntegrations = [hasSheets, hasDoc, hasGmail, hasSlack].filter(Boolean).length;
+
+    // Add time for each integration
+    baseTime += hasMultipleIntegrations * 3;
+
+    // Add time for JavaScript parsing if Sheets present
+    if (hasSheets) baseTime += 2;
+
+    // Add time for merging if both Sheets and Doc
+    if (hasSheets && hasDoc) baseTime += 2;
+
+    // Add time for multiple output channels
+    if (hasGmail && hasSlack) baseTime += 2;
+
+    // Add time based on prompt length (complexity indicator)
+    const promptLength = userGoal.length;
+    if (promptLength > 200) baseTime += 3;
+    if (promptLength > 400) baseTime += 3;
+
+    return Math.max(12, Math.min(45, baseTime)); // Clamp between 12-45 seconds
+  }
+
+  /**
+   * Get current progress percentage based on phase
+   */
+  private getCurrentProgressPercentage(): number {
+    const phaseProgress: Record<string, number> = {
+      'understand': 20,
+      'planning': 50,
+      'construction': 75,
+      'validation': 90,
+      'healing': 85,
+      'verification': 95,
+      'learning': 99,
+    };
+    return phaseProgress[this.state.phase] || 0;
+  }
+
+  /**
+   * Update progress and notify callback
+   */
+  private updateProgress(phase: string, progressPercentage: number): void {
+    if (!this.config.onProgress) return;
+
+    const elapsed = this.startTime > 0 ? (Date.now() - this.startTime) / 1000 : 0;
+
+    this.config.onProgress({
+      status: 'generating',
+      estimated_time_seconds: this.estimatedTime,
+      elapsed_time_seconds: Math.round(elapsed * 10) / 10,
+      progress_percentage: Math.min(99, Math.max(0, Math.round(progressPercentage))),
+      current_phase: phase,
+    });
+  }
+
+  /**
+   * Smart model selection based on task type and phase
+   * Optimized according to specific operation requirements:
+   * - Intent parsing / node extraction → qwen2.5:7b (CPU) - Fast, light
+   * - Workflow generation (business logic) → llama3:8b (GPU) - Better reasoning
+   * - Code generation (TS/JS) → deepseek-coder:6.7b (GPU) - Higher accuracy
+   * - Refactoring / infra fixes → codellama:7b (GPU) - Handles large structured files
+   * - General chat / explanations → mistral:7b (CPU) - Balanced, quick
+   * - Emergency fallback → qwen2.5:7b (CPU) - Ultra-fast
+   */
+  private selectModelForTask(
+    phase: string,
+    taskType?: string,
+    userGoal?: string
+  ): string {
+    const goalLower = (userGoal || this.state.goal || '').toLowerCase();
+    
+    // Detect if this is a code generation task (JavaScript/TypeScript)
+    const hasCode = goalLower.includes('code') || goalLower.includes('javascript') || 
+                   goalLower.includes('script') || goalLower.includes('js') ||
+                   taskType === 'code_generation' || taskType === 'javascript';
+    
+    // Detect if this is a chat/explanation task (analyzeRequest, refineRequest)
+    const isChatTask = taskType === 'chat' || taskType === 'explanation' || 
+                      taskType === 'analysis' || phase === 'chat';
+    
+    // Model selection based on operation type
+    switch (phase) {
+      case 'understand':
+        // Intent parsing / node extraction → qwen2.5:7b (CPU) - Fast, light
+        // Used in: phase0_SummarizeAndClarify, phase1_UnderstandAndSummarize, extractRequiredNodes
+        return 'qwen2.5:7b';
+        
+      case 'planning':
+      case 'construction':
+        // Workflow generation (business logic) → llama3:8b (GPU) - Better reasoning
+        // Used in: phase2_Planning, phase3_WorkflowConstruction
+        // BUT: If generating JavaScript code, use deepseek-coder
+        if (hasCode) {
+          // Code generation (TS/JS) → deepseek-coder:6.7b (GPU) - Higher accuracy
+          return 'deepseek-coder:6.7b';
+        }
+        return 'llama3:8b';
+        
+      case 'validation':
+      case 'verification':
+        // Validation/verification → qwen2.5:7b (CPU) - Fast for checking
+        return 'qwen2.5:7b';
+        
+      case 'healing':
+        // Refactoring / infra fixes → codellama:7b (GPU) - Handles large structured files
+        // Used in: phase5_ErrorHandlingAndSelfHealing
+        return 'codellama:7b';
+        
+      case 'chat':
+      case 'explanation':
+        // General chat / explanations → mistral:7b (CPU) - Balanced, quick
+        // Used in: analyzeRequest, refineRequest
+        return 'mistral:7b';
+        
+      default:
+        // Default: qwen2.5:7b (CPU) - Fast general-purpose
+        // Also used for emergency fallback
+        return 'qwen2.5:7b';
+    }
+  }
+
+  /**
+   * Helper method: Call Ollama LLM with timeout protection
+   * Uses task-specific model selection for optimal performance
+   * Ollama-only: No fallbacks, fail-fast on errors
+   */
+  private async callLLMWithFallback(
+    messages: LLMMessage[],
+    options: { temperature?: number; maxTokens?: number; phase?: string; taskType?: string }
+  ): Promise<LLMResponse> {
+    // CRITICAL: Add per-call timeout (30s max per LLM call)
+    const LLM_CALL_TIMEOUT = 30000;
+    const timeoutPromise = new Promise<LLMResponse>((_, reject) => {
+      setTimeout(() => reject(new Error('LLM call timeout: Exceeded 30s limit')), LLM_CALL_TIMEOUT);
+    });
+
+    // Select optimal model based on task/phase
+    const selectedModel = options.phase 
+      ? this.selectModelForTask(options.phase, options.taskType, this.state.goal)
+      : this.config.model;
+    
+    // Use Ollama only - no fallbacks
+    try {
+      console.log(`[AGENT] Using Ollama with model: ${selectedModel} for phase: ${options.phase || 'default'}`);
+      const llmCall = this.llm.chat('ollama', messages, {
+        model: selectedModel,
+        temperature: options.temperature ?? this.config.temperature,
+        maxTokens: options.maxTokens,
+      });
+      
+      // Race against timeout
+      return await Promise.race([llmCall, timeoutPromise]);
+    } catch (error: any) {
+      const errorMsg = error instanceof Error ? error.message : String(error);
+      console.error(`[AGENT] Ollama call failed: ${errorMsg}`);
+      // Fail-fast: Throw clear error, no fallback attempts
+      throw new Error(`Ollama LLM call failed: ${errorMsg}`);
+    }
+  }
+
+  /**
+   * STEP 1: Analyze user request and generate clarifying questions
+   */
+  /**
+   * STEP 1: Analyze user request and generate clarifying questions
+   */
+  async analyzeRequest(userGoal: string): Promise<AnalysisResult> {
+    console.log('[AGENT] Analyzing request and generating questions...');
+
+    try {
+      // First, get a basic summary using the existing method
+      const basicSummary = await this.phase0_SummarizeAndClarify(userGoal);
+
+      // Now generate questions and options
+      const prompt = `You are an expert workflow consultant.
+      USER GOAL: "${userGoal}"
+      CLARIFIED GOAL: "${basicSummary}"
+      
+      Your task is to:
+      1. condensed the user goal into a 30-40 word summary.
+      2. Generate 3-4 multiple-choice questions to clarify ambiguities or user preferences.
+         - Questions should focus on: Timing (when?), Channels (Instagram/Slack/Email?), Content Type (what data?), Frequency.
+         - Provide 3-4 realistic options for each question.
+      
+      Respond with JSON:
+      {
+        "summary": "30-40 word summary of the user's request",
+        "questions": [
+          {
+            "id": "q1",
+            "text": "The question text?",
+            "options": ["Option 1", "Option 2", "Option 3"]
+          }
+        ],
+        "predictedStepCount": 5
+      }`;
+
+      const messages: LLMMessage[] = [
+        { role: 'system', content: 'You are a helpful workflow consultant. Return valid JSON only.' },
+        { role: 'user', content: prompt }
+      ];
+
+      const response = await this.callLLMWithFallback(messages, {
+        temperature: 0.3,
+        maxTokens: 1500, // Limit tokens for faster responses
+        phase: 'chat', // Use mistral:7b for general chat/explanations
+        taskType: 'explanation',
+      });
+
+      let resultText = response.content.trim();
+      // Safer JSON extraction
+      if (resultText.includes('```json')) {
+        const parts = resultText.split('```json');
+        if (parts.length > 1) {
+          resultText = parts[1].split('```')[0].trim();
+        }
+      } else if (resultText.includes('```')) {
+        const parts = resultText.split('```');
+        if (parts.length > 1) {
+          resultText = parts[1].split('```')[0].trim();
+        }
+      }
+
+      let result;
+      try {
+        result = JSON.parse(resultText);
+      } catch (parseError) {
+        console.error('[AGENT] JSON Parse Error in analyzeRequest:', parseError);
+        console.error('[AGENT] Raw response:', resultText);
+        // Fallback
+        return {
+          summary: basicSummary,
+          questions: [],
+          clarifiedPromptPreview: basicSummary,
+          predictedStepCount: 3
+        };
+      }
+
+      return {
+        summary: result.summary || basicSummary,
+        questions: result.questions || [],
+        clarifiedPromptPreview: basicSummary,
+        predictedStepCount: result.predictedStepCount || 5
+      };
+    } catch (error) {
+      console.error('[AGENT] Error in analyzeRequest:', error);
+      // Fallback to prevent blocking the user
+      const fallbackSummary = userGoal.substring(0, 50) + '...';
+      return {
+        summary: fallbackSummary,
+        questions: [],
+        clarifiedPromptPreview: userGoal,
+        predictedStepCount: 3
+      };
+    }
+  }
+
+  /**
+   * STEP 2: Refine prompt based on user answers and identify requirements
+   */
+  async refineRequest(userGoal: string, qa: Array<{ question: string, answer: string }>): Promise<RefinementResult> {
+    console.log('[AGENT] Refining request based on answers...');
+
+    try {
+      const qaContext = qa.map(item => `Q: ${item.question}\nA: ${item.answer}`).join('\n\n');
+
+      const prompt = `You are an expert workflow architect.
+    ORIGINAL GOAL: "${userGoal}"
+    
+    USER ANSWERS TO CLARIFYING QUESTIONS:
+    ${qaContext}
+    
+    Task 1: Rewrite the user goal into a single, highly detailed, precise prompt that incorporates all the user's answers.
+            This new prompt will be used to build the automation.
+            
+    Task 2: Identify ALL external requirements (API Keys, URLs, Credentials) needed for this workflow.
+            - If Instagram is mentioned, require "Instagram Credentials" or "Instagram API Key".
+            - If Sheets, require "Spreadsheet URL".
+            
+    Respond with JSON:
+    {
+      "refinedPrompt": "The new detailed prompt...",
+      "requirements": [
+        {
+          "key": "unique_key_name",
+          "label": "Human Readable Label",
+          "type": "text|url|api_key",
+          "description": "What is this and where to get it?"
+        }
+      ]
+    }`;
+
+      const messages: LLMMessage[] = [
+        { role: 'system', content: 'You are an expert workflow architect. Return valid JSON only.' },
+        { role: 'user', content: prompt }
+      ];
+
+      const response = await this.callLLMWithFallback(messages, {
+        temperature: 0.2,
+        maxTokens: 1500, // Limit tokens for faster responses
+        phase: 'chat', // Use mistral:7b for general chat/explanations
+        taskType: 'explanation',
+      });
+
+      let resultText = response.content.trim();
+      if (resultText.includes('```json')) {
+        resultText = resultText.split('```json')[1].split('```')[0].trim();
+      } else if (resultText.includes('```')) {
+        resultText = resultText.split('```')[1].split('```')[0].trim();
+      }
+
+      return JSON.parse(resultText);
+    } catch (error) {
+      console.error('[AGENT] Error in refineRequest:', error);
+      // Fallback: return original goal and no specific requirements
+      return {
+        refinedPrompt: userGoal,
+        requirements: []
+      };
+    }
+  }
+
+  /**
+   * Main execution method - follows the 7-phase autonomous agent process
+   */
+  async execute(userGoal: string, userConfig: Record<string, any> = {}): Promise<any> {
+    this.state.goal = userGoal;
+    this.state.userConfig = userConfig;
+    this.state.iteration = 0;
+    this.startTime = Date.now();
+    this.estimatedTime = this.estimateTime(userGoal);
+
+    console.log(`[AGENT] Starting autonomous workflow generation for goal: "${userGoal}"`);
+    console.log(`[AGENT] Estimated time: ${this.estimatedTime} seconds`);
+
+    // Send initial progress
+    this.updateProgress('Initializing', 0);
+
+    // Main execution loop - continues until goal is 100% achieved
+    // CRITICAL: Hard timeout guard at 15s to prevent edge function timeouts (30s limit)
+    const HARD_TIMEOUT_MS = 15000; // 15 seconds - fail fast before edge function timeout
+    
+    while (this.state.iteration < this.state.maxIterations) {
+      // GUARD: Check for hard timeout (20s limit for edge function safety)
+      const elapsed = Date.now() - this.startTime;
+      if (elapsed > HARD_TIMEOUT_MS) {
+        console.error(`[AGENT] Hard timeout exceeded (20s). Elapsed: ${elapsed}ms. Breaking loop.`);
+        break; // Will fall through to fallback generation
+      }
+
+      this.state.iteration++;
+      console.log(`[AGENT] Iteration ${this.state.iteration}/${this.state.maxIterations}, Phase: ${this.state.phase}`);
+
+      try {
+        switch (this.state.phase) {
+          case 'understand':
+            this.updateProgress('Understanding & Planning', 10);
+            // OPTIMIZATION: When maxIterations <= 5, combine understand + planning to save 1 API call
+            if (this.config.maxIterations <= 5) {
+              console.log('[AGENT] Optimizing: Combining understand + planning phases (maxIterations <= 5)');
+              await this.phase1_UnderstandAndPlan_Combined(userGoal, userConfig);
+              this.updateProgress('Workflow Design', 50);
+            } else {
+              await this.phase1_UnderstandAndSummarize(userGoal, userConfig);
+              this.updateProgress('Understanding & Planning', 20);
+            }
+            break;
+          case 'planning':
+            this.updateProgress('Workflow Design', 30);
+            await this.phase2_Planning();
+            this.updateProgress('Workflow Design', 50);
+            break;
+          case 'construction':
+            this.updateProgress('Node Configuration', 55);
+            await this.phase3_WorkflowConstruction();
+            this.updateProgress('Node Configuration', 75);
+            break;
+          case 'validation':
+            this.updateProgress('Validation & Simulation', 77);
+
+            // OPTIMIZATION: Skip expensive LLM validation if maxIterations <= 5
+            if (this.config.maxIterations <= 5) {
+              console.log('[AGENT] Optimizing: Skipping LLM validation regarding maxIterations <= 5');
+              // We rely on static validation performed at the end of phase 3
+              if (this.state.errors.length > 0) {
+                this.state.phase = 'healing';
+              } else {
+                this.state.phase = 'verification';
+              }
+              break;
+            }
+
+            await this.phase4_ValidationAndSimulation();
+            this.updateProgress('Validation & Simulation', 90);
+
+            if (this.state.errors.length === 0) {
+              this.state.phase = 'verification';
+            } else {
+              this.state.phase = 'healing';
+            }
+            break;
+          case 'healing':
+            this.updateProgress('Error Handling', 85);
+            await this.phase5_ErrorHandlingAndSelfHealing();
+            break;
+          case 'verification':
+            this.updateProgress('Final Optimization', 92);
+
+            // OPTIMIZATION: Skip expensive LLM verification if maxIterations <= 5
+            if (this.config.maxIterations <= 5) {
+              console.log('[AGENT] Optimizing: Skipping LLM verification regarding maxIterations <= 5');
+              this.updateProgress('Completed', 100);
+              if (this.config.onProgress) {
+                const totalTime = (Date.now() - this.startTime) / 1000;
+                this.config.onProgress({
+                  status: 'completed',
+                  estimated_time_seconds: this.estimatedTime,
+                  elapsed_time_seconds: Math.round(totalTime * 10) / 10,
+                  progress_percentage: 100,
+                  current_phase: 'Completed',
+                });
+              }
+              return this.state.workflow;
+            }
+
+            const goalMet = await this.phase6_GoalVerification();
+            if (goalMet) {
+              // FINAL CHECK: Verify workflow is not just a fallback (trigger + log)
+              const finalCheck = this.verifyGoalProgrammatically(this.state.goal, this.state.workflow);
+              if (!finalCheck.passed) {
+                console.error(`[AGENT] Final check FAILED: ${finalCheck.reason}`);
+                this.state.errors.push({
+                  type: 'final_validation_failed',
+                  message: finalCheck.reason,
+                  fix: finalCheck.fix,
+                });
+                this.state.phase = 'planning';
+                break;
+              }
+
+              // Skip learning phase if learning is disabled
+              if (!this.config.enableLearning) {
+                this.updateProgress('Completed', 100);
+              } else {
+                this.updateProgress('Final Optimization', 98);
+                await this.phase7_LearningAndMemoryUpdate();
+                this.updateProgress('Completed', 100);
+              }
+
+              // Send completion
+              if (this.config.onProgress) {
+                const totalTime = (Date.now() - this.startTime) / 1000;
+                this.config.onProgress({
+                  status: 'completed',
+                  estimated_time_seconds: this.estimatedTime,
+                  elapsed_time_seconds: Math.round(totalTime * 10) / 10,
+                  progress_percentage: 100,
+                  current_phase: 'Completed',
+                });
+              }
+
+              return this.state.workflow;
+            }
+            // Goal not met, restart from planning
+            this.state.phase = 'planning';
+            break;
+          case 'learning':
+            this.updateProgress('Final Optimization', 99);
+            await this.phase7_LearningAndMemoryUpdate();
+            this.updateProgress('Completed', 100);
+
+            // Send completion
+            if (this.config.onProgress) {
+              const totalTime = (Date.now() - this.startTime) / 1000;
+              this.config.onProgress({
+                status: 'completed',
+                estimated_time_seconds: this.estimatedTime,
+                elapsed_time_seconds: Math.round(totalTime * 10) / 10,
+                progress_percentage: 100,
+                current_phase: 'Completed',
+              });
+            }
+
+            return this.state.workflow;
+        }
+      } catch (error) {
+        console.error(`[AGENT] Error in phase ${this.state.phase}:`, error);
+        this.state.errors.push({
+          type: 'phase_error',
+          message: error instanceof Error ? error.message : String(error),
+          fix: 'Retrying with error correction',
+        });
+
+        // Update progress even on error
+        if (this.config.onProgress) {
+          const elapsed = this.startTime > 0 ? (Date.now() - this.startTime) / 1000 : 0;
+          this.config.onProgress({
+            status: 'generating',
+            estimated_time_seconds: this.estimatedTime,
+            elapsed_time_seconds: Math.round(elapsed * 10) / 10,
+            progress_percentage: Math.min(95, Math.max(0, this.getCurrentProgressPercentage())),
+            current_phase: `Error handling: ${this.state.phase}`,
+          });
+        }
+
+        this.state.phase = 'healing';
+      }
+    }
+
+    // If we've exhausted iterations, check if we have a valid workflow
+    if (this.state.workflow) {
+      // Verify it's not just a fallback
+      const nodeTypes = this.state.workflow.nodes?.map((n: any) => n.type) || [];
+      const isFallback = nodeTypes.length <= 2 && nodeTypes.includes('manual_trigger') && nodeTypes.includes('log_output');
+
+      if (!isFallback) {
+        console.warn(`[AGENT] Max iterations reached. Returning current workflow (${nodeTypes.length} nodes).`);
+        return this.state.workflow;
+      }
+    }
+
+    // If we only have a fallback or no workflow, return emergency fallback instead of throwing
+    console.error(`[AGENT] Max iterations reached and no valid workflow generated. Generating emergency fallback.`);
+
+    // Create emergency fallback workflow
+    const fallbackWorkflow = {
+      name: "Partially Generated Workflow",
+      summary: "The agent could not strictly validate this workflow within the time limit. A basic structure is provided for you to edit.",
+      nodes: [
+        {
+          id: "trigger_1",
+          type: "manual_trigger",
+          position: { x: 250, y: 100 },
+          config: {},
+          data: { label: "Manual Trigger" }
+        },
+        {
+          id: "log_1",
+          type: "log_output",
+          position: { x: 550, y: 100 },
+          config: {
+            message: "Workflow generation incomplete. Please add nodes manually."
+          },
+          data: { label: "Log Output" }
+        }
+      ],
+      edges: [
+        {
+          id: "e1",
+          source: "trigger_1",
+          target: "log_1"
+        }
+      ]
+    };
+
+    if (this.config.onProgress) {
+      this.config.onProgress({
+        status: 'completed',
+        estimated_time_seconds: this.estimatedTime,
+        elapsed_time_seconds: Math.round((Date.now() - this.startTime) / 1000 * 10) / 10,
+        progress_percentage: 100,
+        current_phase: 'Completed (Fallback)'
+      });
+    }
+
+    return fallbackWorkflow;
+  }
+
+  /**
+   * PHASE 0: SUMMARIZE & CLARIFY
+   * First, create a clear, structured summary of the user's intent
+   */
+  private async phase0_SummarizeAndClarify(userGoal: string): Promise<string> {
+    console.log('[PHASE 0] Summarizing and clarifying user goal...');
+
+    const summaryPrompt = `You are an expert at understanding natural language workflow requests. 
+Your task is to create a clear, structured summary of what the user wants.
+
+USER REQUEST: "${userGoal}"
+
+Create a comprehensive summary that:
+1. Identifies the MAIN GOAL (what the workflow should accomplish)
+2. Extracts KEY ACTIONS (what steps need to happen)
+3. Identifies TRIGGER TYPE (what starts the workflow)
+4. Lists REQUIRED INTEGRATIONS (which services/tools are needed)
+5. Identifies OUTPUT DESTINATION (where results should go)
+
+Respond with a JSON object:
+{
+  "mainGoal": "One sentence describing the primary objective",
+  "keyActions": ["action 1", "action 2", "action 3"],
+  "triggerType": "webhook|form|schedule|chat|manual|error|interval",
+  "integrations": ["service1", "service2"],
+  "outputDestination": "where the final result goes",
+  "clarifiedPrompt": "A clear, structured version of the user's request that removes ambiguity"
+}
+
+Be precise. If the user says "webhook", use "webhook" trigger. If they say "form", use "form" trigger.
+If they say "schedule" or "daily" or "every day", use "schedule" trigger.
+If they say "chat" or "chatbot", use "chat" trigger.`;
+
+    const messages: LLMMessage[] = [
+      { role: 'system', content: 'You are a precise summarization agent. Always respond with valid JSON only.' },
+      { role: 'user', content: summaryPrompt },
+    ];
+
+      const response = await this.callLLMWithFallback(messages, {
+        temperature: 0.1, // Very low temperature for precise summarization
+        maxTokens: 1000, // Limit tokens for faster responses
+        phase: 'understand',
+      });
+
+    let summaryText = response.content.trim();
+    if (summaryText.includes('```json')) {
+      summaryText = summaryText.split('```json')[1].split('```')[0].trim();
+    } else if (summaryText.includes('```')) {
+      summaryText = summaryText.split('```')[1].split('```')[0].trim();
+    }
+
+    const summary = JSON.parse(summaryText);
+    console.log('[PHASE 0] Summary complete:', JSON.stringify(summary, null, 2));
+
+    // Return the clarified prompt for use in next phase
+    return summary.clarifiedPrompt || userGoal;
+  }
+
+  /**
+   * PHASE 1: UNDERSTAND & SUMMARIZE
+   * Deeply analyze the USER_GOAL and extract intent, inputs, outputs, constraints
+   * Now enhanced with training example references
+   */
+  private async phase1_UnderstandAndSummarize(userGoal: string, userConfig: Record<string, any>): Promise<void> {
+    console.log('[PHASE 1] Understanding and summarizing goal with training examples...');
+
+    // First, get a clear summary
+    const clarifiedGoal = await this.phase0_SummarizeAndClarify(userGoal);
+
+    // Import training examples helper
+    const { getTrainingExampleContext } = await import('./training-examples.ts');
+    const trainingContext = getTrainingExampleContext(clarifiedGoal, 3);
+
+    // Detect email/gmail keywords for special handling
+    const goalLower = clarifiedGoal.toLowerCase();
+    const hasGmail = goalLower.includes('gmail') || goalLower.includes('email');
+    const emailPreference = hasGmail ? 'google_gmail' : null;
+
+    // 🚨 CRITICAL: Check for form keywords
+    const formKeywords = [
+      'form', 'create a form', 'form data', 'user data', 'collect data', 'collect user data',
+      'name', 'email', 'mobile', 'phone', 'contact', 'registration', 'survey', 'feedback',
+      'submission', 'user input', 'input from users', 'contact form', 'registration form',
+      'feedback form', 'data collection', 'take the user data', 'user information',
+      'gather data', 'collect information', 'user submission'
+    ];
+    const requiresFormNode = formKeywords.some(keyword => goalLower.includes(keyword));
+
+    const prompt = `You are an expert workflow analysis agent. Analyze the user's goal and extract all critical information.
+
+ORIGINAL USER GOAL: "${userGoal}"
+CLARIFIED GOAL: "${clarifiedGoal}"
+
+USER PROVIDED CONFIGURATION:
+${JSON.stringify(userConfig, null, 2)}
+
+${trainingContext}
+
+${this.nodeKnowledge}
+
+🚨🚨🚨 CRITICAL: REFERENCE TRAINING EXAMPLES ABOVE 🚨🚨🚨
+If you see similar workflows in the training examples section, you MUST:
+1. Use the SAME node types as shown in the examples
+2. Follow the SAME data flow pattern
+3. Apply the SAME structural approach
+4. Match the trigger type from similar examples
+
+🚨🚨🚨 CRITICAL TRIGGER SELECTION RULES 🚨🚨🚨
+${requiresFormNode ? `
+⚠️⚠️⚠️ FORM NODE DETECTED ⚠️⚠️⚠️
+- User goal contains form-related keywords: "${formKeywords.filter(k => goalLower.includes(k)).join(', ')}"
+- YOU MUST use "form" node as the trigger
+- DO NOT use manual_trigger, webhook, or any other trigger
+- Form node outputs: {data: {field1: value1, ...}, files: [], meta: {...}}
+- Access form data in downstream nodes using: {{input.data.fieldName}} (NOT input.formData)
+- Extract field names from user goal (e.g., "name", "email", "mobile")
+` : ''}
+
+CRITICAL EMAIL NODE SELECTION RULE:
+- If user mentions "gmail", "email", or "send email" → MUST use google_gmail node (operation: "send")
+- google_gmail is THE ONLY EMAIL NODE TYPE AVAILABLE
+- google_gmail works with any Gmail account without verification
+- DO NOT use any other email node type - ONLY google_gmail exists
+
+Analyze this goal and respond with a JSON object containing:
+{
+  "intent": "Clear description of what the user wants to achieve",
+  "requiredInputs": ["list of required input data/triggers"],
+  "expectedOutputs": ["list of expected outputs/actions"],
+  "constraints": ["any constraints, limitations, or requirements"],
+  "ambiguities": ["any ambiguous aspects and your best assumptions to resolve them"],
+  "summary": "Concise internal goal summary for the agent",
+  "triggerType": "${requiresFormNode ? 'form' : 'manual_trigger'}",
+  "emailNodeType": "${emailPreference || 'google_gmail'}",
+  "similarTrainingExample": "Which training example (if any) is most similar? Reference its number and key patterns",
+  "nodesToUse": ["list of node types that MUST be included based on training examples and user goal"],
+  ${requiresFormNode ? `"formFields": ["extract field names from goal like name, email, mobile"],` : ''}
+  ${requiresFormNode ? `"formConfig": {"fields": "JSON array of form fields with name, label, type, required, placeholder"},` : ''}
+}
+
+Be thorough and precise. Resolve ambiguities using best-practice assumptions.
+CRITICAL: If a training example above matches the user's goal, explicitly reference it and use its node pattern.`;
+
+    const messages: LLMMessage[] = [
+      { role: 'system', content: 'You are a precise workflow analysis agent. Always respond with valid JSON only.' },
+      { role: 'user', content: prompt },
+    ];
+
+    const response = await this.callLLMWithFallback(messages, {
+      temperature: 0.2, // Low temperature for precise analysis
+      phase: 'understand',
+    });
+
+    let analysisText = response.content.trim();
+    // Extract JSON from markdown code blocks if present
+    if (analysisText.includes('```json')) {
+      analysisText = analysisText.split('```json')[1].split('```')[0].trim();
+    } else if (analysisText.includes('```')) {
+      analysisText = analysisText.split('```')[1].split('```')[0].trim();
+    }
+
+    this.state.analysis = JSON.parse(analysisText);
+    console.log('[PHASE 1] Analysis complete:', JSON.stringify(this.state.analysis, null, 2));
+
+    this.state.phase = 'planning';
+  }
+
+  /**
+   * PHASE 2: PLANNING (GOAL DECOMPOSITION)
+   * Break goal into atomic sub-tasks and map to workflow nodes
+   * Enhanced with training example references
+   */
+  private async phase2_Planning(): Promise<void> {
+    console.log('[PHASE 2] Planning workflow structure with training examples...');
+
+    const analysisContext = this.state.analysis;
+    const memoryContext = this.buildMemoryContext();
+    const goalLower = this.state.goal.toLowerCase();
+    const hasGmail = goalLower.includes('gmail') || goalLower.includes('email');
+    const requiredNodes = this.extractRequiredNodes(this.state.goal);
+
+    // Get training examples for planning phase
+    const { getTrainingExampleContext } = await import('./training-examples.ts');
+    const trainingContext = getTrainingExampleContext(this.state.goal, 3);
+
+    // 🚨 Check if form node is required
+    const formKeywords = [
+      'form', 'create a form', 'form data', 'user data', 'collect data', 'collect user data',
+      'name', 'email', 'mobile', 'phone', 'contact', 'registration', 'survey', 'feedback',
+      'submission', 'user input', 'input from users', 'contact form', 'registration form',
+      'feedback form', 'data collection', 'take the user data', 'user information',
+      'gather data', 'collect information', 'user submission'
+    ];
+    const requiresFormNode = formKeywords.some(keyword => goalLower.includes(keyword));
+
+    // Extract form fields from goal
+    const formFields: string[] = [];
+    if (requiresFormNode) {
+      if (goalLower.includes('name')) formFields.push('name');
+      if (goalLower.includes('email')) formFields.push('email');
+      if (goalLower.includes('mobile') || goalLower.includes('phone')) formFields.push('mobile');
+      if (goalLower.includes('message')) formFields.push('message');
+      if (formFields.length === 0) formFields.push('name', 'email', 'message');
+    }
+
+    const prompt = `You are an expert workflow planning agent. Create a detailed execution plan.
+
+USER GOAL: "${this.state.goal}"
+
+GOAL ANALYSIS:
+${JSON.stringify(analysisContext, null, 2)}
+
+${trainingContext}
+
+REQUIRED NODES (MUST be included in plan):
+${JSON.stringify(requiredNodes, null, 2)}
+
+🚨🚨🚨 CRITICAL: USE TRAINING EXAMPLES ABOVE 🚨🚨🚨
+If a similar training example exists above:
+1. Use the EXACT same node types from that example
+2. Follow the EXACT same data flow pattern
+3. Match the EXACT same structure
+4. Reference the example number in your plan
+
+${requiresFormNode ? `
+🚨🚨🚨 CRITICAL: FORM NODE REQUIRED 🚨🚨🚨
+- User goal requires a FORM node as the trigger
+- DO NOT use manual_trigger, webhook, or any other trigger
+- Form node MUST be the first node in the workflow
+- Form fields detected: ${formFields.join(', ')}
+- Form node outputs: {formData: {${formFields.map(f => `${f}: "value"`).join(', ')}}, files: [], meta: {...}}
+- Downstream nodes MUST use {{input.formData.${formFields[0] || 'fieldName'}}} to access form data
+` : ''}
+
+${memoryContext}
+
+${this.nodeKnowledge}
+
+CRITICAL PLANNING RULES:
+1. ${requiresFormNode ? '🚨 YOU MUST use "form" node as the trigger - DO NOT use manual_trigger' : 'Start with appropriate trigger node'}
+2. YOU MUST include ALL required nodes listed above - missing any node means the plan is INCOMPLETE
+3. ${hasGmail ? 'For email: Use google_gmail (operation: "send")' : 'For email: Use google_gmail (operation: "send")'}
+4. For Google Sheets: MUST include javascript node after google_sheets to parse data
+5. Plan must cover ALL steps from trigger to final output
+${requiresFormNode ? `6. Form node must have fields configured: ${formFields.map(f => `{name: "${f}", label: "${f.charAt(0).toUpperCase() + f.slice(1)}", type: "${f === 'email' ? 'email' : f === 'mobile' || f === 'phone' ? 'tel' : f === 'message' ? 'textarea' : 'text'}", required: true, placeholder: "Enter your ${f}"}`).join(', ')}` : ''}
+
+Create a detailed execution plan as JSON:
+{
+  "subTasks": [
+    {
+      "id": "task_1",
+      "description": "What this task does",
+      "nodeType": "node_type_from_available_list",
+      "config": {"key": "value"},
+      "order": 1,
+      "dependencies": [],
+      "basedOnTrainingExample": "Which training example (if any) this task is based on"
+    }
+  ],
+  "executionOrder": ["task_1", "task_2", ...],
+  "errorHandling": {
+    "retryLogic": "description of retry strategy",
+    "fallbackPaths": ["description of fallback actions"]
+  },
+  "dataFlow": "Description of how data flows between nodes",
+  "trainingExampleReference": "${analysisContext.similarTrainingExample || 'None'}",
+  "nodesFromTrainingExample": ["list of nodes that match the training example pattern"]
+}
+
+Ensure:
+- Every sub-task maps to a valid node type
+- ALL required nodes from the list above are included in subTasks
+- If a training example matches, use its EXACT node pattern
+- Execution order is logical (DAG - no cycles)
+- Error handling is included for critical nodes
+- Data flow matches the training example pattern (if applicable)`;
+
+    const messages: LLMMessage[] = [
+      { role: 'system', content: 'You are a precise workflow planning agent. Always respond with valid JSON only.' },
+      { role: 'user', content: prompt },
+    ];
+
+    const response = await this.callLLMWithFallback(messages, {
+      temperature: 0.3,
+      phase: 'planning',
+    });
+
+    let planText = response.content.trim();
+    if (planText.includes('```json')) {
+      planText = planText.split('```json')[1].split('```')[0].trim();
+    } else if (planText.includes('```')) {
+      planText = planText.split('```')[1].split('```')[0].trim();
+    }
+
+    this.state.plan = JSON.parse(planText);
+    console.log('[PHASE 2] Planning complete:', JSON.stringify(this.state.plan, null, 2));
+
+    this.state.phase = 'construction';
+  }
+
+  /**
+   * Helper to repair common JSON syntax errors from LLM output
+   */
+  private repairJson(text: string): string {
+    let clean = text.trim();
+    // Remove markdown if present
+    if (clean.includes('```json')) clean = clean.split('```json')[1].split('```')[0].trim();
+    else if (clean.includes('```')) clean = clean.split('```')[1].split('```')[0].trim();
+
+    // Fix bad escaped characters (backslashes)
+    // Replace backslashes that are NOT standard escapes (\", \\, \/, \b, \f, \n, \r, \t) nor unicode (\uXXXX) with double backslashes
+    // This fixes paths like "C:\Users" becoming "C:\\Users"
+    clean = clean.replace(/\\(?![/bfnrtu"\\{]|u[0-9a-fA-F]{4})/g, "\\\\");
+
+    return clean;
+  }
+
+  /**
+   * OPTIMIZED: COMBINED PHASE 1 & 2 (Understand + Plan)
+   * When maxIterations=1, combine both phases into a single API call to save quota
+   */
+  private async phase1_UnderstandAndPlan_Combined(userGoal: string, userConfig: Record<string, any>): Promise<void> {
+    console.log('[PHASE 1+2 COMBINED] Understanding, analyzing, and planning workflow...');
+
+    // Detect email/gmail keywords for special handling
+    const goalLower = userGoal.toLowerCase();
+    const hasGmail = goalLower.includes('gmail') || goalLower.includes('email');
+    const emailPreference = hasGmail ? 'google_gmail' : null;
+
+    // Check for form keywords
+    const formKeywords = [
+      'form', 'create a form', 'form data', 'user data', 'collect data', 'collect user data',
+      'name', 'email', 'mobile', 'phone', 'contact', 'registration', 'survey', 'feedback',
+      'submission', 'user input', 'input from users', 'contact form', 'registration form',
+      'feedback form', 'data collection', 'take the user data', 'user information',
+      'gather data', 'collect information', 'user submission'
+    ];
+    const requiresFormNode = formKeywords.some(keyword => goalLower.includes(keyword));
+
+    // Extract form fields from goal
+    const formFields: string[] = [];
+    if (requiresFormNode) {
+      if (goalLower.includes('name')) formFields.push('name');
+      if (goalLower.includes('email')) formFields.push('email');
+      if (goalLower.includes('mobile') || goalLower.includes('phone')) formFields.push('mobile');
+      if (goalLower.includes('message')) formFields.push('message');
+      if (formFields.length === 0) formFields.push('name', 'email', 'message');
+    }
+
+    const requiredNodes = this.extractRequiredNodes(userGoal);
+    const memoryContext = this.buildMemoryContext();
+
+    const prompt = `You are an expert workflow analysis and planning agent. Analyze the user's goal AND create a detailed execution plan in ONE response.
+
+USER GOAL: "${userGoal}"
+
+USER PROVIDED CONFIGURATION:
+${JSON.stringify(userConfig, null, 2)}
+
+${this.nodeKnowledge}
+
+🚨🚨🚨 CRITICAL TRIGGER SELECTION RULES 🚨🚨🚨
+${requiresFormNode ? `
+⚠️⚠️⚠️ FORM NODE DETECTED ⚠️⚠️⚠️
+- User goal contains form-related keywords: "${formKeywords.filter(k => goalLower.includes(k)).join(', ')}"
+- YOU MUST use "form" node as the trigger
+- DO NOT use manual_trigger, webhook, or or any other trigger
+- Form node outputs: {formData: {field1: value1, ...}, files: [], meta: {...}}
+- Access form data in downstream nodes using: {{input.formData.fieldName}}
+- Extract field names from user goal (e.g., "name", "email", "mobile")
+` : ''}
+
+CRITICAL EMAIL NODE SELECTION RULE:
+- If user mentions "gmail", "email", or "send email" → MUST use google_gmail node (operation: "send")
+- google_gmail is THE ONLY EMAIL NODE TYPE AVAILABLE
+
+REQUIRED NODES (MUST be included in plan):
+${JSON.stringify(requiredNodes, null, 2)}
+
+${memoryContext}
+
+CRITICAL PLANNING RULES:
+1. ${requiresFormNode ? '🚨 YOU MUST use "form" node as the trigger - DO NOT use manual_trigger' : 'Start with appropriate trigger node'}
+2. YOU MUST include ALL required nodes listed above
+3. For email: Use google_gmail (operation: "send")
+4. For Google Sheets: MUST include javascript node after google_sheets to parse data
+5. Plan must cover ALL steps from trigger to final output
+
+Respond with a SINGLE JSON object containing BOTH analysis AND plan:
+{
+  "analysis": {
+    "intent": "Clear description of what the user wants to achieve",
+    "requiredInputs": ["list of required input data/triggers"],
+    "expectedOutputs": ["list of expected outputs/actions"],
+    "constraints": ["any constraints, limitations, or requirements"],
+    "ambiguities": ["any ambiguous aspects and your best assumptions to resolve them"],
+    "summary": "Concise internal goal summary for the agent",
+    "triggerType": "${requiresFormNode ? 'form' : 'manual_trigger'}",
+    "emailNodeType": "${emailPreference || 'google_gmail'}"
+  },
+  "plan": {
+    "subTasks": [
+      {
+        "id": "task_1",
+        "description": "What this task does",
+        "nodeType": "node_type_from_available_list",
+        "config": {"key": "value"},
+        "order": 1,
+        "dependencies": []
+      }
+    ],
+    "executionOrder": ["task_1", "task_2", ...],
+    "errorHandling": {
+      "retryLogic": "description of retry strategy",
+      "fallbackPaths": ["description of fallback actions"]
+    },
+    "dataFlow": "Description of how data flows between nodes"
+  }
+}
+
+Ensure:
+- Analysis is thorough and precise
+- Plan includes ALL required nodes from the list above
+- Every sub-task maps to a valid node type
+- Execution order is logical (DAG - no cycles)
+- Data flow is clearly defined`;
+
+    const messages: LLMMessage[] = [
+      { role: 'system', content: 'You are a precise workflow analysis and planning agent. Always respond with valid JSON only.' },
+      { role: 'user', content: prompt },
+    ];
+
+    const response = await this.callLLMWithFallback(messages, {
+      temperature: 0.3,
+      phase: 'planning',
+    });
+
+    let combined;
+    const responseText = response.content.trim();
+
+    try {
+      // Attempt to repair and parse the JSON
+      const repaired = this.repairJson(responseText);
+      combined = JSON.parse(repaired);
+
+      // Basic validation
+      if (!combined.analysis || !combined.plan) {
+        throw new Error('Missing analysis or plan fields');
+      }
+    } catch (parseError) {
+      console.error('[PHASE 1+2 COMBINED] JSON Parse failed. Using fallback plan to avoid crash.', parseError);
+      console.error('[PHASE 1+2 COMBINED] Parsed text preview:', responseText.substring(0, 200));
+
+      // Fallback to safe default plan so we can proceed to construction
+      combined = {
+        analysis: {
+          intent: "Construct workflow for: " + userGoal,
+          summary: "Analysis failed due to malformed LLM output. Proceeding with best-effort construction.",
+          requiredInputs: [],
+          expectedOutputs: [],
+          triggerType: requiresFormNode ? 'form' : 'manual_trigger',
+          emailNodeType: emailPreference || 'google_gmail'
+        },
+        plan: {
+          subTasks: [
+            // Just one generic task to pass validation, Phase 3 will do the real work
+            { id: "task_1", description: "Execute workflow logic", nodeType: requiresFormNode ? 'form' : 'manual_trigger', order: 1, dependencies: [] }
+          ],
+          executionOrder: ["task_1"],
+          dataFlow: "Linear flow"
+        }
+      };
+    }
+
+    // Set both analysis and plan from the combined response (or fallback)
+    this.state.analysis = combined.analysis;
+    this.state.plan = combined.plan;
+
+    console.log('[PHASE 1+2 COMBINED] Analysis and plan complete (or fallback applied)');
+    this.state.phase = 'construction';
+  }
+
+  /**
+   * PHASE 3: WORKFLOW CONSTRUCTION
+   * Build the complete workflow with correct node configurations
+   * Enhanced to use training examples for accurate node selection
+   */
+  private async phase3_WorkflowConstruction(): Promise<void> {
+    console.log('[PHASE 3] Constructing workflow using training examples...');
+
+    const plan = this.state.plan;
+    const analysis = this.state.analysis;
+    const goalLower = this.state.goal.toLowerCase();
+    const hasGmail = goalLower.includes('gmail') || goalLower.includes('email');
+    const userConfig = this.state.userConfig || {};
+
+    // Extract required nodes from goal for validation
+    const requiredNodes = this.extractRequiredNodes(this.state.goal);
+
+    // Get training examples for construction phase
+    const { getTrainingExampleContext } = await import('./training-examples.ts');
+    const trainingContext = getTrainingExampleContext(this.state.goal, 3);
+
+    // Extract similar training example from analysis if available
+    const similarExample = analysis?.similarTrainingExample || '';
+
+    // 🚨 Check if form node is required
+    const formKeywords = [
+      'form', 'create a form', 'form data', 'user data', 'collect data', 'collect user data',
+      'name', 'email', 'mobile', 'phone', 'contact', 'registration', 'survey', 'feedback',
+      'submission', 'user input', 'input from users', 'contact form', 'registration form',
+      'feedback form', 'data collection', 'take the user data', 'user information',
+      'gather data', 'collect information', 'user submission'
+    ];
+    const requiresFormNode = formKeywords.some(keyword => goalLower.includes(keyword));
+
+    // Extract form fields
+    const formFields: any[] = [];
+    if (requiresFormNode) {
+      const fieldNames: string[] = [];
+      if (goalLower.includes('name')) fieldNames.push('name');
+      if (goalLower.includes('email')) fieldNames.push('email');
+      if (goalLower.includes('mobile') || goalLower.includes('phone')) fieldNames.push('mobile');
+      if (goalLower.includes('message')) fieldNames.push('message');
+      if (fieldNames.length === 0) fieldNames.push('name', 'email', 'message');
+
+      formFields.push(...fieldNames.map(fn => {
+        const config: any = {
+          name: fn,
+          label: fn.charAt(0).toUpperCase() + fn.slice(1),
+          required: true,
+          placeholder: `Enter your ${fn}`
+        };
+        if (fn === 'email') config.type = 'email';
+        else if (fn === 'mobile' || fn === 'phone') config.type = 'tel';
+        else if (fn === 'message') config.type = 'textarea';
+        else config.type = 'text';
+        return config;
+      }));
+    }
+
+    const prompt = `You are an expert workflow construction agent. Build a COMPLETE, executable workflow that achieves 100% of the user's goal.
+
+USER GOAL: "${this.state.goal}"
+
+USER PROVIDED CONFIGURATION (USE THESE VALUES):
+${JSON.stringify(userConfig, null, 2)}
+
+PLAN:
+${JSON.stringify(plan, null, 2)}
+
+ANALYSIS:
+${JSON.stringify(analysis, null, 2)}
+
+${trainingContext}
+
+REQUIRED NODES (based on goal):
+${JSON.stringify(requiredNodes, null, 2)}
+
+🚨🚨🚨 CRITICAL: FOLLOW TRAINING EXAMPLES EXACTLY 🚨🚨🚨
+${similarExample ? `Similar Training Example Identified: ${similarExample}` : ''}
+If a training example above matches this workflow:
+1. Use the EXACT same node types in the EXACT same order
+2. Follow the EXACT same data flow pattern
+3. Use the EXACT same node configurations
+4. Match the EXACT same structure
+5. Reference the example number in your reasoning
+
+CRITICAL: The training examples are PROVEN, PRODUCTION-READY workflows.
+If your workflow matches a training example, you MUST replicate its structure exactly.
+
+🚨🚨🚨 CRITICAL: EXPLICITLY MENTIONED NODES ARE MANDATORY 🚨🚨🚨
+If the user explicitly listed nodes in a "Nodes Used:" section, those nodes MUST be included in the workflow.
+The required nodes list above includes ALL nodes that MUST be present - do NOT skip any of them.
+
+${this.nodeKnowledge}
+
+CRITICAL CONSTRUCTION RULES:
+1. ${requiresFormNode ? '🚨🚨🚨 YOU MUST use "form" node as the FIRST node - DO NOT use manual_trigger or any other trigger' : 'Start with appropriate trigger node (manual_trigger, webhook, schedule, etc.)'}
+2. 🚨 YOU MUST include ALL required nodes listed above - missing any node means workflow is INCOMPLETE and WRONG
+3. If "datadog" is in required nodes → YOU MUST use datadog node for monitoring/log operations
+4. If "if_else" or "if" is in required nodes → YOU MUST use if_else node for conditional logic
+5. If "slack" is in required nodes → YOU MUST use slack_webhook or slack_message node
+3. Position nodes with x spacing of 300px, y spacing of 150px (start at x:250, y:100)
+4. Include ALL required configuration fields for each node
+${requiresFormNode ? `5. Form node MUST have fields configured as JSON string: ${JSON.stringify(formFields)}` : '5. Use template variables ({{input.field}}) for data passing'}
+${requiresFormNode ? `6. 🚨 CRITICAL: Form nodes output data in input.data, NOT input.formData. JavaScript validation MUST use input.data.name, input.data.email, input.data.mobile` : '6. Use template variables ({{input.field}}) for data passing'}
+7. For if_else nodes: MUST have both true and false output edges
+8. Connect nodes in logical flow from trigger to output
+9. End with output actions (gmail, slack, etc.) if user wants to send data
+${requiresFormNode ? `10. For Slack output: Use text like "Name: {{input.data.name}}\\nEmail: {{input.data.email}}\\nMobile: {{input.data.mobile}}" (form nodes output in input.data, NOT input.formData)` : ''}
+11. ${hasGmail ? 'FOR EMAIL: Use google_gmail node with operation: "send"' : 'For email: Use google_gmail (operation: "send")'}
+12. For Google Sheets: ALWAYS add javascript node after google_sheets read to parse array-of-arrays
+13. CRITICAL: JavaScript node MUST format data as readable TEXT string, not objects
+14. JavaScript node MUST return {content: "formatted text", text: "formatted text", body: "formatted text"}
+15. Output nodes (gmail, slack) MUST use {{input.content}} or {{input.text}} to get the formatted text
+16. If combining Google Sheets + Google Doc: Use merge_data node first, then javascript to format both
+17. DO NOT create minimal workflows - create COMPLETE workflows with ALL required nodes
+
+Build the complete workflow as JSON:
+{
+  "name": "Workflow name",
+  "nodes": [
+    {
+      "id": "unique_id",
+      "type": "node_type",
+      "position": {"x": number, "y": number},
+      "config": { /* ALL required fields with proper values */ }
+    }
+  ],
+  "edges": [
+    {
+      "id": "edge_id",
+      "source": "source_node_id",
+      "target": "target_node_id",
+      "sourceHandle": "optional for conditionals"
+    }
+  ]
+}
+
+VALIDATION BEFORE RETURNING:
+- Count nodes: Must have trigger + all required nodes from goal
+- 🚨 CRITICAL: Check that ALL nodes in the required nodes list are present in the workflow
+- Check: If "datadog" is in required nodes → MUST have datadog node
+- Check: If "if_else" or "if" is in required nodes → MUST have if_else node
+- Check: If goal mentions "google sheets" → must have google_sheets node
+- Check: If goal mentions "google doc" → must have google_doc node  
+- Check: If goal mentions "gmail" or "email" → must have google_gmail node
+- Check: If goal mentions "slack" → must have slack_webhook or slack_message node
+- Check: If goal mentions "send" → must have output node(s)
+- CRITICAL: If workflow has google_sheets → MUST have javascript node to parse data
+- CRITICAL: JavaScript node MUST return formatted text in {content, text, body} fields
+- CRITICAL: Output nodes (gmail, slack) MUST use {{input.content}} or {{input.text}} template variables
+- If ANY required node is missing, the workflow is INCOMPLETE and WRONG - DO NOT return it
+- USE USER PROVIDED CONFIGURATION values in node configs (e.g., documentId, spreadsheetId, webhookUrl, email addresses)
+
+JAVASCRIPT NODE CODE EXAMPLES:
+
+🚨🚨🚨 CRITICAL: JavaScript validation code MUST match trigger type 🚨🚨🚨
+- If trigger is "form" → use input.data.name, input.data.email, input.data.mobile
+- If trigger is "webhook" → use input.body.name, input.body.email, input.body.mobile
+- Form nodes output: {data: {name, email, mobile}, form: {...}, meta: {...}}
+- Webhook nodes output: {body: {name, email, mobile}, headers: {...}, query: {...}}
+
+Example validation code for FORM trigger:
+    const email = input.data?.email || '';
+    const name = input.data?.name || '';
+    const mobile = input.data?.mobile || '';
+    
+    // Email validation
+    const emailRegex = /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/;
+    const isValidEmail = email && emailRegex.test(email);
+    
+    // Name validation (non-empty, at least 2 chars)
+    const isValidName = name && name.trim().length >= 2;
+    
+    // Mobile validation (numeric, 10+ digits)
+    const mobileRegex = /^[0-9]{10,15}$/;
+    const isValidMobile = mobile && mobileRegex.test(mobile.replace(/[^0-9]/g, ''));
+    
+    const isValid = isValidEmail && isValidName && isValidMobile;
+    
+    return {
+      isValid,
+      email,
+      name,
+      mobile,
+      errors: {
+        email: isValidEmail ? null : 'Invalid email format',
+        name: isValidName ? null : 'Name must be at least 2 characters',
+        mobile: isValidMobile ? null : 'Mobile must be 10-15 digits'
+      }
+    };
+
+Example validation code for WEBHOOK trigger:
+    const email = input.body?.email || '';
+    const name = input.body?.name || '';
+    const mobile = input.body?.mobile || input.body?.mobile_no || '';
+    
+    // Same validation logic as above...
+    // (use input.body instead of input.data)
+
+JAVASCRIPT NODE CODE EXAMPLES FOR DATA FORMATTING:
+- For Google Sheets only:
+  const sheetsData = input.data || [];
+  let sheetsText = "Data from Google Sheets:\\n";
+  if (sheetsData.length === 0) {
+    sheetsText += "No data found in Google Sheets.\\n";
+  } else {
+    const headers = sheetsData[0] || [];
+    const dataRows = sheetsData.slice(1);
+    dataRows.forEach((row, idx) => {
+      const rowText = row.map((cell, i) => {
+        const header = headers[i] || \`Column\${i + 1}\`;
+        return \`\${header}: \${cell || ''}\`;
+      }).join(', ');
+      sheetsText += \`Row \${idx + 1}: \${rowText}\\n\`;
+    });
+  }
+  return { content: sheetsText, text: sheetsText, body: sheetsText };
+
+- For Google Sheets + Google Doc (from merge_data):
+  const sheetsInput = input.sheetsInput || input.input1 || {};
+  const docInput = input.docInput || input.input2 || {};
+  const sheetsData = sheetsInput.data || [];
+  const docContent = docInput.content || docInput.text || '';
+  let combinedText = "Data from Google Sheets:\\n";
+  if (sheetsData.length === 0) {
+    combinedText += "No data found in Google Sheets.\\n\\n";
+  } else {
+    const headers = sheetsData[0] || [];
+    const dataRows = sheetsData.slice(1);
+    dataRows.forEach((row, idx) => {
+      const rowText = row.map((cell, i) => {
+        const header = headers[i] || \`Column\${i + 1}\`;
+        return \`\${header}: \${cell || ''}\`;
+      }).join(', ');
+      combinedText += \`Row \${idx + 1}: \${rowText}\\n\`;
+    });
+  }
+  combinedText += "\\nData from Google Document:\\n";
+  combinedText += docContent || "No Google Doc content found.\\n";
+  return { content: combinedText, text: combinedText, body: combinedText };`;
+
+    const messages: LLMMessage[] = [
+      { role: 'system', content: 'You are a precise workflow construction agent. Always start with a trigger node. Always include all required config fields. Always respond with valid JSON only.' },
+      { role: 'user', content: prompt },
+    ];
+
+      // Detect if JavaScript code generation is needed
+      const needsJavaScript = requiredNodes.includes('javascript') || 
+                             goalLower.includes('javascript') || 
+                             goalLower.includes('code') ||
+                             goalLower.includes('script');
+      
+      const response = await this.callLLMWithFallback(messages, {
+        temperature: 0.4,
+        maxTokens: 2000, // Limit tokens for faster responses
+        phase: 'construction',
+        taskType: needsJavaScript ? 'code_generation' : undefined, // Use deepseek-coder for code generation
+      });
+
+    let workflowText = response.content.trim();
+    if (workflowText.includes('```json')) {
+      workflowText = workflowText.split('```json')[1].split('```')[0].trim();
+    } else if (workflowText.includes('```')) {
+      workflowText = workflowText.split('```')[1].split('```')[0].trim();
+    }
+
+    this.state.workflow = JSON.parse(workflowText);
+
+    // 🚨 CRITICAL: Check and fix form node if required
+    // goalLower, formKeywords, and requiresFormNode already declared earlier in this method (lines 527, 535, 542), reuse them
+
+    if (requiresFormNode && this.state.workflow.nodes) {
+      const nodeTypes = this.state.workflow.nodes.map((n: any) => n.type || n.type);
+      const hasFormNode = nodeTypes.includes('form');
+
+      if (!hasFormNode) {
+        console.log('[PHASE 3] CRITICAL: Form node required but missing - AUTO-FIXING');
+
+        // Extract field names
+        const fieldNames: string[] = [];
+        if (goalLower.includes('name')) fieldNames.push('name');
+        if (goalLower.includes('email')) fieldNames.push('email');
+        if (goalLower.includes('mobile') || goalLower.includes('phone')) fieldNames.push('mobile');
+        if (goalLower.includes('message')) fieldNames.push('message');
+        if (fieldNames.length === 0) fieldNames.push('name', 'email', 'message');
+
+        const formFields = fieldNames.map(fn => {
+          const config: any = {
+            name: fn,
+            label: fn.charAt(0).toUpperCase() + fn.slice(1),
+            required: true,
+            placeholder: `Enter your ${fn}`
+          };
+          if (fn === 'email') config.type = 'email';
+          else if (fn === 'mobile' || fn === 'phone') config.type = 'tel';
+          else if (fn === 'message') config.type = 'textarea';
+          else config.type = 'text';
+          return config;
+        });
+
+        // Find and replace manual_trigger with form
+        const triggerNode = this.state.workflow.nodes.find((n: any) =>
+          (n.type || n.data?.type) === 'manual_trigger'
+        );
+
+        if (triggerNode) {
+          console.log(`[PHASE 3] Replacing manual_trigger with form node at ${triggerNode.id}`);
+          triggerNode.type = 'form';
+          triggerNode.data = triggerNode.data || {};
+          triggerNode.data.type = 'form';
+          triggerNode.data.label = 'Form';
+          triggerNode.config = {
+            fields: JSON.stringify(formFields),
+            submitButtonText: 'Submit',
+            successMessage: 'Thank you for your submission!'
+          };
+        } else {
+          // Add form node at the beginning
+          console.log('[PHASE 3] Adding form node as first node');
+          this.state.workflow.nodes.unshift({
+            id: 'trigger_1',
+            type: 'form',
+            position: { x: 250, y: 100 },
+            data: { type: 'form', label: 'Form' },
+            config: {
+              fields: JSON.stringify(formFields),
+              submitButtonText: 'Submit',
+              successMessage: 'Thank you for your submission!'
+            }
+          });
+
+          // Connect form to first existing node
+          if (this.state.workflow.nodes.length > 1) {
+            this.state.workflow.edges = this.state.workflow.edges || [];
+            this.state.workflow.edges.unshift({
+              id: 'edge_form_1',
+              source: 'trigger_1',
+              target: this.state.workflow.nodes[1].id
+            });
+          }
+        }
+
+        // Update downstream nodes to use formData
+        this.state.workflow.nodes = this.state.workflow.nodes.map((node: any) => {
+          if (node.type === 'slack_webhook' || node.type === 'slack_message') {
+            const config = node.config || {};
+            const formDataText = fieldNames.map(fn => {
+              const label = fn.charAt(0).toUpperCase() + fn.slice(1);
+              return `${label}: {{input.formData.${fn}}}`;
+            }).join('\\n');
+
+            if (node.type === 'slack_webhook') {
+              config.text = config.text || `New Form Submission:\\n${formDataText}`;
+            } else {
+              config.message = config.message || `New Form Submission:\\n${formDataText}`;
+            }
+            node.config = config;
+          }
+          return node;
+        });
+      }
+    }
+
+    // CRITICAL: Replace email_resend with google_gmail if user mentioned gmail/email
+    // hasGmail already declared at line 528 in this method, reuse it
+    if (hasGmail && this.state.workflow.nodes) {
+      this.state.workflow.nodes = this.state.workflow.nodes.map((node: any) => {
+        if (node.type === 'email_resend') {
+          console.log(`[PHASE 3] Replacing email_resend with google_gmail for node ${node.id}`);
+          return {
+            ...node,
+            type: 'google_gmail',
+            config: {
+              ...node.config,
+              operation: 'send',
+              to: node.config.to || '',
+              subject: node.config.subject || 'Message from Workflow',
+              body: node.config.body || node.config.text || '',
+            },
+          };
+        }
+        return node;
+      });
+    }
+
+    // CRITICAL: Validate that all required nodes are present
+    // requiredNodes already declared at line 532 in this method, reuse it
+    const actualNodeTypes = this.state.workflow.nodes?.map((n: any) => n.type) || [];
+    const missingNodes = requiredNodes.filter((req: string) => !actualNodeTypes.includes(req));
+
+    if (missingNodes.length > 0) {
+      console.error(`[PHASE 3] CRITICAL: Missing required nodes: ${missingNodes.join(', ')}`);
+      this.state.errors.push({
+        type: 'missing_required_nodes',
+        message: `Workflow is missing required nodes: ${missingNodes.join(', ')}`,
+        fix: `Add the following nodes: ${missingNodes.join(', ')}`,
+      });
+      // Don't proceed to validation - go to self-healing
+      this.state.phase = 'healing';
+      return;
+    }
+
+    // Apply user config values to nodes
+    this.applyUserConfigToNodes();
+
+    // CRITICAL: Fix JavaScript validation code to use correct input path based on trigger type
+    this.fixJavaScriptValidationCode();
+
+    // CRITICAL: Fix JavaScript node code to ensure proper data formatting
+    this.fixJavaScriptNodeCode();
+
+    // CRITICAL: Fix output nodes to use correct template variables
+    this.fixOutputNodeTemplates();
+
+    // Apply validation fixes immediately
+    this.state.workflow = validateAndFixWorkflow(this.state.workflow);
+
+    console.log('[PHASE 3] Construction complete');
+    this.state.phase = 'validation';
+  }
+
+  /**
+   * Fix JavaScript validation code to use correct input path based on trigger type
+   * CRITICAL: Form nodes output data in input.data, webhook nodes output in input.body
+   */
+  private fixJavaScriptValidationCode(): void {
+    if (!this.state.workflow?.nodes) return;
+
+    // Detect trigger type
+    const triggerNode = this.state.workflow.nodes.find((n: any) =>
+      ['form', 'webhook', 'manual_trigger', 'schedule'].includes(n.type)
+    );
+    const isFormTrigger = triggerNode?.type === 'form';
+    const isWebhookTrigger = triggerNode?.type === 'webhook';
+
+    // Find JavaScript nodes that do validation (checking for email, name, mobile validation)
+    this.state.workflow.nodes = this.state.workflow.nodes.map((node: any) => {
+      if (node.type !== 'javascript') return node;
+
+      const code = node.config?.code || '';
+      const codeLower = code.toLowerCase();
+
+      // Check if this is a validation node (has email/name/mobile validation)
+      const isValidationNode = codeLower.includes('email') &&
+        (codeLower.includes('name') || codeLower.includes('mobile') || codeLower.includes('phone')) &&
+        (codeLower.includes('valid') || codeLower.includes('regex') || codeLower.includes('test'));
+
+      if (!isValidationNode) return node;
+
+      // Fix input path based on trigger type
+      let fixedCode = code;
+
+      if (isFormTrigger) {
+        // Form nodes output: { data: { name, email, mobile }, form: {...}, meta: {...} }
+        // Replace input.body with input.data
+        // Replace input.formData with input.data
+        fixedCode = fixedCode.replace(/input\.body\?\./g, 'input.data?.');
+        fixedCode = fixedCode.replace(/input\.body\./g, 'input.data.');
+        fixedCode = fixedCode.replace(/input\.formData\?\./g, 'input.data?.');
+        fixedCode = fixedCode.replace(/input\.formData\./g, 'input.data.');
+
+        // Also fix the fallback chain
+        fixedCode = fixedCode.replace(/input\.body\s*\|\|/g, 'input.data ||');
+        fixedCode = fixedCode.replace(/input\.formData\s*\|\|/g, 'input.data ||');
+
+        console.log(`[PHASE 3] Fixed JavaScript validation code for form trigger in node ${node.id}`);
+      } else if (isWebhookTrigger) {
+        // Webhook nodes output: { body: { name, email, mobile }, headers: {...}, query: {...} }
+        // Ensure we use input.body
+        fixedCode = fixedCode.replace(/input\.formData\?\./g, 'input.body?.');
+        fixedCode = fixedCode.replace(/input\.formData\./g, 'input.body.');
+        fixedCode = fixedCode.replace(/input\.data\?\./g, 'input.body?.');
+        fixedCode = fixedCode.replace(/input\.data\./g, 'input.body.');
+
+        console.log(`[PHASE 3] Fixed JavaScript validation code for webhook trigger in node ${node.id}`);
+      } else {
+        // For other triggers, use a fallback chain that works for both
+        // This handles cases where the trigger type isn't clear
+        if (!code.includes('input.data') && !code.includes('input.body') && !code.includes('input.formData')) {
+          // No input path specified, add fallback chain
+          const emailMatch = code.match(/(const\s+email\s*=)/);
+          const nameMatch = code.match(/(const\s+name\s*=)/);
+          const mobileMatch = code.match(/(const\s+mobile\s*=)/);
+
+          if (emailMatch || nameMatch || mobileMatch) {
+            // Add fallback chain that works for both form and webhook
+            fixedCode = code.replace(
+              /(const\s+email\s*=)\s*[^;]+;/,
+              '$1 input.data?.email || input.body?.email || input.formData?.email || \'\';'
+            );
+            fixedCode = fixedCode.replace(
+              /(const\s+name\s*=)\s*[^;]+;/,
+              '$1 input.data?.name || input.body?.name || input.formData?.name || \'\';'
+            );
+            fixedCode = fixedCode.replace(
+              /(const\s+mobile\s*=)\s*[^;]+;/,
+              '$1 input.data?.mobile || input.body?.mobile || input.formData?.mobile || input.body?.mobile_no || \'\';'
+            );
+
+            console.log(`[PHASE 3] Added fallback chain to JavaScript validation code in node ${node.id}`);
+          }
+        }
+      }
+
+      if (fixedCode !== code) {
+        node.config = { ...node.config, code: fixedCode };
+        console.log(`[PHASE 3] Updated JavaScript validation code in node ${node.id}`);
+      }
+
+      return node;
+    });
+  }
+
+  /**
+   * Fix JavaScript node code to ensure proper data formatting
+   */
+  private fixJavaScriptNodeCode(): void {
+    if (!this.state.workflow?.nodes) return;
+
+    const goalLower = this.state.goal.toLowerCase();
+    const hasSheets = goalLower.includes('google sheet') || goalLower.includes('sheets');
+    const hasDoc = goalLower.includes('google doc') || goalLower.includes('document');
+    const hasBoth = hasSheets && hasDoc;
+
+    // Detect trigger type to determine input data path
+    const triggerNode = this.state.workflow.nodes.find((n: any) =>
+      ['form', 'webhook', 'manual_trigger', 'schedule'].includes(n.type)
+    );
+    const isFormTrigger = triggerNode?.type === 'form';
+    const isWebhookTrigger = triggerNode?.type === 'webhook';
+
+    // Find JavaScript nodes that need fixing
+    this.state.workflow.nodes = this.state.workflow.nodes.map((node: any) => {
+      if (node.type !== 'javascript') return node;
+
+      const code = node.config?.code || '';
+      const codeLower = code.toLowerCase();
+
+      // Check if code properly formats data as text
+      const hasReturnContent = code.includes('content:') || code.includes('"content"') || code.includes("'content'");
+      const hasReturnText = code.includes('text:') || code.includes('"text"') || code.includes("'text'");
+      const hasReturnBody = code.includes('body:') || code.includes('"body"') || code.includes("'body'");
+      const returnsText = hasReturnContent || hasReturnText || hasReturnBody;
+
+      // If code doesn't return formatted text, fix it
+      if (!returnsText || code.trim() === '' || code.includes('placeholder') || code.includes('TODO')) {
+        console.log(`[PHASE 3] Fixing JavaScript node ${node.id} - generating proper data formatting code`);
+
+        if (hasBoth) {
+          // Both Sheets and Doc - need to handle merge_data input
+          node.config.code = `// Parse and format data from Google Sheets and Google Document
+const sheetsInput = input.sheetsInput || input.input1 || input;
+const docInput = input.docInput || input.input2 || {};
+
+// Process Google Sheets data
+const sheetsData = sheetsInput.data || [];
+let sheetsText = "Data from Google Sheets:\\n";
+if (sheetsData.length === 0) {
+  sheetsText += "No data found in Google Sheets.\\n\\n";
+} else {
+  const headers = sheetsData[0] || [];
+  const dataRows = sheetsData.slice(1);
+  if (dataRows.length === 0) {
+    sheetsText += "No data rows found in Google Sheets.\\n\\n";
+  } else {
+    dataRows.forEach((row, idx) => {
+      const rowText = row.map((cell, i) => {
+        const header = headers[i] || \`Column\${i + 1}\`;
+        return \`\${header}: \${cell || ''}\`;
+      }).join(', ');
+      sheetsText += \`Row \${idx + 1}: \${rowText}\\n\`;
+    });
+    sheetsText += "\\n";
+  }
+}
+
+// Process Google Document content
+const docContent = docInput.content || docInput.text || docInput.body || '';
+let docText = "Data from Google Document:\\n";
+if (!docContent || docContent.trim() === '') {
+  docText += "No Google Doc content found.\\n";
+} else {
+  docText += docContent;
+}
+
+// Combine both sources
+const combinedText = sheetsText + docText;
+
+// Return formatted text for email/Slack
+return {
+  content: combinedText,
+  text: combinedText,
+  body: combinedText,
+  sheetsText: sheetsText,
+  docText: docText
+};`;
+        } else if (hasSheets) {
+          // Only Sheets
+          node.config.code = `// Parse and format data from Google Sheets
+const sheetsData = input.data || [];
+let sheetsText = "Data from Google Sheets:\\n";
+if (sheetsData.length === 0) {
+  sheetsText += "No data found in Google Sheets.\\n";
+} else {
+  const headers = sheetsData[0] || [];
+  const dataRows = sheetsData.slice(1);
+  if (dataRows.length === 0) {
+    sheetsText += "No data rows found in Google Sheets.\\n";
+  } else {
+    dataRows.forEach((row, idx) => {
+      const rowText = row.map((cell, i) => {
+        const header = headers[i] || \`Column\${i + 1}\`;
+        return \`\${header}: \${cell || ''}\`;
+      }).join(', ');
+      sheetsText += \`Row \${idx + 1}: \${rowText}\\n\`;
+    });
+  }
+}
+
+// Return formatted text for email/Slack
+return {
+  content: sheetsText,
+  text: sheetsText,
+  body: sheetsText
+};`;
+        } else if (hasDoc) {
+          // Only Doc - usually doesn't need JavaScript, but if present, format it
+          node.config.code = `// Format data from Google Document
+const docContent = input.content || input.text || input.body || '';
+const docText = docContent ? \`Data from Google Document:\\n\${docContent}\` : "No Google Doc content found.\\n";
+
+// Return formatted text for email/Slack
+return {
+  content: docText,
+  text: docText,
+  body: docText
+};`;
+        }
+      }
+
+      return node;
+    });
+  }
+
+  /**
+   * Fix output nodes to use correct template variables from JavaScript nodes
+   */
+  private fixOutputNodeTemplates(): void {
+    if (!this.state.workflow?.nodes) return;
+
+    // Find JavaScript nodes and output nodes
+    const jsNodes = this.state.workflow.nodes.filter((n: any) => n.type === 'javascript');
+    const outputNodes = this.state.workflow.nodes.filter((n: any) =>
+      ['google_gmail', 'slack_webhook', 'slack_message'].includes(n.type)
+    );
+
+    // Find edges to determine which output nodes receive data from JavaScript nodes
+    const edges = this.state.workflow.edges || [];
+
+    outputNodes.forEach((outputNode: any) => {
+      // Find if this output node receives data from a JavaScript node
+      const incomingEdges = edges.filter((e: any) => e.target === outputNode.id);
+      const hasJsInput = incomingEdges.some((e: any) => {
+        const sourceNode = this.state.workflow.nodes.find((n: any) => n.id === e.source);
+        return sourceNode?.type === 'javascript';
+      });
+
+      // Also check if it receives from merge_data (which might come from JS)
+      const hasMergeInput = incomingEdges.some((e: any) => {
+        const sourceNode = this.state.workflow.nodes.find((n: any) => n.id === e.source);
+        return sourceNode?.type === 'merge_data';
+      });
+
+      if (hasJsInput || hasMergeInput) {
+        // This output node should use template variables from JavaScript/merge_data
+        const config = outputNode.config || {};
+
+        if (outputNode.type === 'google_gmail' && config.operation === 'send') {
+          // Gmail should use {{input.content}} or {{input.text}}
+          if (!config.body || (!config.body.includes('{{input.content}}') &&
+            !config.body.includes('{{input.text}}') &&
+            !config.body.includes('{{input.body}}'))) {
+            console.log(`[PHASE 3] Fixing Gmail node ${outputNode.id} - adding template variable`);
+            config.body = config.body || '{{input.content}}';
+            if (!config.body.includes('{{input')) {
+              config.body = '{{input.content}}';
+            }
+          }
+        }
+
+        if (outputNode.type === 'slack_webhook') {
+          // Slack webhook should use {{input.content}} or {{input.text}}
+          if (!config.text || (!config.text.includes('{{input.content}}') &&
+            !config.text.includes('{{input.text}}') &&
+            !config.text.includes('{{input.body}}'))) {
+            console.log(`[PHASE 3] Fixing Slack webhook node ${outputNode.id} - adding template variable`);
+            config.text = config.text || '{{input.content}}';
+            if (!config.text.includes('{{input')) {
+              config.text = '{{input.content}}';
+            }
+          }
+        }
+
+        if (outputNode.type === 'slack_message') {
+          // Slack message should use {{input.content}} in message field
+          if (!config.message || (!config.message.includes('{{input.content}}') &&
+            !config.message.includes('{{input.text}}') &&
+            !config.message.includes('{{input.body}}'))) {
+            console.log(`[PHASE 3] Fixing Slack message node ${outputNode.id} - adding template variable`);
+            config.message = config.message || '{{input.content}}';
+            if (!config.message.includes('{{input')) {
+              config.message = '{{input.content}}';
+            }
+          }
+        }
+
+        // Update the node
+        const nodeIndex = this.state.workflow.nodes.findIndex((n: any) => n.id === outputNode.id);
+        if (nodeIndex >= 0) {
+          this.state.workflow.nodes[nodeIndex] = { ...outputNode, config };
+        }
+      } else {
+        // Check if it receives directly from google_doc
+        const hasDocInput = incomingEdges.some((e: any) => {
+          const sourceNode = this.state.workflow.nodes.find((n: any) => n.id === e.source);
+          return sourceNode?.type === 'google_doc';
+        });
+
+        if (hasDocInput) {
+          const config = outputNode.config || {};
+
+          if (outputNode.type === 'google_gmail' && config.operation === 'send') {
+            if (!config.body || !config.body.includes('{{input.content}}')) {
+              console.log(`[PHASE 3] Fixing Gmail node ${outputNode.id} - using {{input.content}} from google_doc`);
+              config.body = '{{input.content}}';
+            }
+          }
+
+          if (outputNode.type === 'slack_webhook') {
+            if (!config.text || !config.text.includes('{{input.content}}')) {
+              console.log(`[PHASE 3] Fixing Slack webhook node ${outputNode.id} - using {{input.content}} from google_doc`);
+              config.text = '{{input.content}}';
+            }
+          }
+
+          const nodeIndex = this.state.workflow.nodes.findIndex((n: any) => n.id === outputNode.id);
+          if (nodeIndex >= 0) {
+            this.state.workflow.nodes[nodeIndex] = { ...outputNode, config };
+          }
+        }
+      }
+    });
+  }
+
+  /**
+   * Apply user-provided configuration values to workflow nodes
+   */
+  private applyUserConfigToNodes(): void {
+    const userConfig = this.state.userConfig || {};
+    if (!this.state.workflow?.nodes) return;
+
+    this.state.workflow.nodes = this.state.workflow.nodes.map((node: any) => {
+      const config = node.config || {};
+
+      // Google Doc
+      if (node.type === 'google_doc' && config.operation === 'read') {
+        config.documentId = config.documentId ||
+          userConfig.documentId ||
+          userConfig.google_doc_id ||
+          userConfig.google_doc_url ||
+          '';
+      }
+
+      // Google Sheets
+      if (node.type === 'google_sheets' && config.operation === 'read') {
+        config.spreadsheetId = config.spreadsheetId ||
+          userConfig.spreadsheetId ||
+          userConfig.google_sheet_id ||
+          userConfig.google_sheet_url ||
+          '';
+        config.sheetName = config.sheetName || userConfig.sheetName || userConfig.sheet_name || 'Sheet1';
+      }
+
+      // Slack
+      if (node.type === 'slack_webhook' || node.type === 'slack_message') {
+        config.webhookUrl = config.webhookUrl ||
+          userConfig.webhookUrl ||
+          userConfig.slack_webhook ||
+          '';
+      }
+
+      // Gmail
+      if (node.type === 'google_gmail' && config.operation === 'send') {
+        config.to = config.to || userConfig.to || userConfig.email || '';
+        config.subject = config.subject || userConfig.subject || 'Message from Workflow';
+        // Don't override body if it already has template variables
+        if (!config.body || (!config.body.includes('{{input') && !config.body.trim())) {
+          config.body = config.body || userConfig.body || '{{input.content}}';
+        }
+      }
+
+      return { ...node, config };
+    });
+  }
+
+  /**
+   * Extract required nodes from user goal
+   */
+  private extractRequiredNodes(goal: string): string[] {
+    const goalLower = goal.toLowerCase();
+    const required: string[] = [];
+
+    // 🚨 CRITICAL: Parse explicit "Nodes Used:" section FIRST (highest priority)
+    const nodesUsedMatch = goal.match(/nodes?\s+used[:\s]+([^\n]+)/i);
+    if (nodesUsedMatch) {
+      const nodesUsedText = nodesUsedMatch[1].trim();
+      const explicitNodes = nodesUsedText.split(/[,\n]/).map(n => n.trim()).filter(n => n.length > 0);
+
+      console.log('[EXTRACT NODES] Found explicit "Nodes Used:" section:', explicitNodes);
+
+      // Map common node name variations to actual node types
+      const nodeNameMap: Record<string, string> = {
+        'datadog': 'datadog',
+        'data dog': 'datadog',
+        'if': 'if_else',
+        'if/else': 'if_else',
+        'if else': 'if_else',
+        'conditional': 'if_else',
+        'slack': 'slack_webhook',
+        'slack webhook': 'slack_webhook',
+        'slack message': 'slack_message',
+        'webhook': 'webhook',
+        'form': 'form',
+        'schedule': 'schedule',
+        'manual': 'manual_trigger',
+        'manual trigger': 'manual_trigger',
+        'google sheets': 'google_sheets',
+        'google sheet': 'google_sheets',
+        'sheets': 'google_sheets',
+        'google doc': 'google_doc',
+        'google document': 'google_doc',
+        'gmail': 'google_gmail',
+        'email': 'google_gmail',
+        'javascript': 'javascript',
+        'js': 'javascript',
+        'github': 'github',
+        'gitlab': 'gitlab',
+        'pagerduty': 'pagerduty',
+        'jenkins': 'jenkins',
+        'docker': 'docker',
+        'kubernetes': 'kubernetes',
+        'k8s': 'kubernetes',
+      };
+
+      for (const nodeName of explicitNodes) {
+        const nodeNameLower = nodeName.toLowerCase().trim();
+        const mappedNode = nodeNameMap[nodeNameLower];
+
+        if (mappedNode) {
+          if (!required.includes(mappedNode)) {
+            required.push(mappedNode);
+            console.log(`[EXTRACT NODES] Mapped "${nodeName}" → "${mappedNode}"`);
+          }
+        } else {
+          // Try direct match (case-insensitive)
+          const directMatch = Object.keys(nodeNameMap).find(key =>
+            key.toLowerCase() === nodeNameLower ||
+            nodeNameLower.includes(key.toLowerCase()) ||
+            key.toLowerCase().includes(nodeNameLower)
+          );
+          if (directMatch && !required.includes(nodeNameMap[directMatch])) {
+            required.push(nodeNameMap[directMatch]);
+            console.log(`[EXTRACT NODES] Direct match: "${nodeName}" → "${nodeNameMap[directMatch]}"`);
+          } else {
+            console.warn(`[EXTRACT NODES] Unknown node name in "Nodes Used:" section: "${nodeName}"`);
+          }
+        }
+      }
+    }
+
+    // 🚨 CRITICAL: Check for form keywords - but only if not already specified
+    if (!required.includes('form') && !required.includes('webhook') && !required.includes('schedule')) {
+      const formKeywords = [
+        'form', 'create a form', 'form data', 'user data', 'collect data', 'collect user data',
+        'name', 'email', 'mobile', 'phone', 'contact', 'registration', 'survey', 'feedback',
+        'submission', 'user input', 'input from users', 'contact form', 'registration form',
+        'feedback form', 'data collection', 'take the user data', 'user information',
+        'gather data', 'collect information', 'user submission'
+      ];
+
+      const requiresFormNode = formKeywords.some(keyword => goalLower.includes(keyword));
+
+      if (requiresFormNode) {
+        required.push('form'); // Form node is REQUIRED
+        console.log('[EXTRACT NODES] Form keywords detected - form node is REQUIRED');
+      }
+    }
+
+    // Add default trigger only if no trigger specified
+    if (!required.some(node => ['form', 'webhook', 'schedule', 'manual_trigger', 'interval', 'chat_trigger'].includes(node))) {
+      required.push('manual_trigger');
+    }
+
+    // Google Sheets (if not already added)
+    if (!required.includes('google_sheets') && (goalLower.includes('google sheet') || goalLower.includes('sheets'))) {
+      required.push('google_sheets');
+      if (!required.includes('javascript')) {
+        required.push('javascript'); // Always need JS to parse sheets data
+      }
+    }
+
+    // Google Doc (if not already added)
+    if (!required.includes('google_doc') && (goalLower.includes('google doc') || goalLower.includes('document'))) {
+      required.push('google_doc');
+    }
+
+    // Gmail/Email (if not already added)
+    if (!required.includes('google_gmail') && (goalLower.includes('gmail') || goalLower.includes('email') || goalLower.includes('send email'))) {
+      required.push('google_gmail');
+    }
+
+    // Slack (if not already added)
+    if (!required.includes('slack_webhook') && !required.includes('slack_message') && goalLower.includes('slack')) {
+      required.push('slack_webhook'); // Default to slack_webhook
+    }
+
+    // Datadog (if not already added, check for monitoring/logs keywords)
+    if (!required.includes('datadog')) {
+      const datadogKeywords = ['datadog', 'data dog', 'monitor logs', 'log monitoring', 'monitoring', 'observability'];
+      if (datadogKeywords.some(keyword => goalLower.includes(keyword))) {
+        required.push('datadog');
+        console.log('[EXTRACT NODES] Datadog keywords detected - datadog node is REQUIRED');
+      }
+    }
+
+    // If/Else logic (if not already added, check for conditional keywords)
+    if (!required.includes('if_else')) {
+      const ifElseKeywords = ['if', 'else', 'conditional', 'check', 'validate', 'threshold', 'exceed'];
+      if (ifElseKeywords.some(keyword => goalLower.includes(keyword))) {
+        required.push('if_else');
+        console.log('[EXTRACT NODES] Conditional logic keywords detected - if_else node is REQUIRED');
+      }
+    }
+
+    console.log('[EXTRACT NODES] Final required nodes:', required);
+    return required;
+  }
+
+  /**
+   * PHASE 4: VALIDATION & SIMULATION
+   * Simulate execution and validate the workflow
+   */
+  private async phase4_ValidationAndSimulation(): Promise<void> {
+    console.log('[PHASE 4] Validating and simulating workflow...');
+
+    const workflow = this.state.workflow;
+    const analysis = this.state.analysis;
+    const goalLower = this.state.goal.toLowerCase();
+    const hasGmail = goalLower.includes('gmail') || goalLower.includes('email');
+
+    // Pre-check: Replace email_resend with google_gmail if user mentioned gmail/email
+    if (hasGmail && workflow.nodes) {
+      workflow.nodes = workflow.nodes.map((node: any) => {
+        if (node.type === 'email_resend') {
+          console.log(`[PHASE 4] Pre-validation: Replacing email_resend with google_gmail for node ${node.id}`);
+          return {
+            ...node,
+            type: 'google_gmail',
+            config: {
+              ...node.config,
+              operation: 'send',
+              to: node.config.to || '',
+              subject: node.config.subject || 'Message from Workflow',
+              body: node.config.body || node.config.text || '',
+            },
+          };
+        }
+        return node;
+      });
+      this.state.workflow = workflow;
+    }
+
+    const prompt = `You are an expert workflow validation agent. Simulate execution and identify ALL possible errors.
+
+WORKFLOW:
+${JSON.stringify(workflow, null, 2)}
+
+EXPECTED BEHAVIOR (from analysis):
+${JSON.stringify(analysis, null, 2)}
+
+${this.nodeKnowledge}
+
+${hasGmail ? 'CRITICAL: User mentioned "gmail" or "email". Workflow MUST use google_gmail node (operation: "send"). Any other email node type is INVALID.' : ''}
+
+Simulate step-by-step execution and identify ANY possible failure points. Respond with JSON:
+{
+  "validationStatus": "PASS" | "FAIL",
+  "errors": [
+    {
+      "nodeId": "node_id",
+      "type": "error_type",
+      "message": "What's wrong",
+      "severity": "critical" | "warning",
+      "fix": "How to fix it"
+    }
+  ],
+  "warnings": [
+    {
+      "nodeId": "node_id",
+      "message": "Warning message",
+      "fix": "Recommendation"
+    }
+  ],
+  "simulationResults": {
+    "canExecute": true/false,
+    "dataFlowIssues": ["issues"],
+    "missingConfig": ["list of missing required fields"],
+    "invalidConnections": ["list of invalid node connections"]
+  }
+}
+
+Be thorough. Check:
+- All required config fields are present
+- Node connections are valid
+- Data flow is correct
+- Template variables reference valid fields
+- Error handling is in place
+${hasGmail ? '- If any email node other than google_gmail exists, that is a CRITICAL ERROR - must be google_gmail' : ''}`;
+
+    const messages: LLMMessage[] = [
+      { role: 'system', content: 'You are a thorough validation agent. Identify ALL errors. Always respond with valid JSON only.' },
+      { role: 'user', content: prompt },
+    ];
+
+    const response = await this.callLLMWithFallback(messages, {
+      temperature: 0.2,
+      phase: 'validation',
+    });
+
+    let validationText = response.content.trim();
+    if (validationText.includes('```json')) {
+      validationText = validationText.split('```json')[1].split('```')[0].trim();
+    } else if (validationText.includes('```')) {
+      validationText = validationText.split('```')[1].split('```')[0].trim();
+    }
+
+    const validation = JSON.parse(validationText);
+
+    // Also run programmatic validation
+    const programmaticErrors = this.validateProgrammatically(workflow);
+    validation.errors = [...(validation.errors || []), ...programmaticErrors];
+
+    if (validation.validationStatus === 'PASS' && validation.errors.length === 0) {
+      console.log('[PHASE 4] Validation PASSED');
+      this.state.phase = 'verification';
+    } else {
+      console.log(`[PHASE 4] Validation FAILED: ${validation.errors.length} errors found`);
+      this.state.errors = validation.errors || [];
+      this.state.phase = 'healing';
+    }
+  }
+
+  /**
+   * PHASE 5: ERROR HANDLING & SELF-HEALING
+   * Automatically fix all detected errors
+   */
+  private async phase5_ErrorHandlingAndSelfHealing(): Promise<void> {
+    console.log('[PHASE 5] Self-healing: Fixing errors...');
+
+    if (this.state.errors.length === 0) {
+      this.state.phase = 'verification';
+      return;
+    }
+
+    const workflow = this.state.workflow;
+    const errors = this.state.errors;
+    const memoryFixes = this.findMemoryFixes(errors);
+    const goal = this.state.goal;
+    const requiredNodes = this.extractRequiredNodes(goal);
+
+    // Check if we have missing required nodes - if so, rebuild from scratch
+    const hasMissingNodes = errors.some(e =>
+      e.type === 'missing_required_nodes' ||
+      e.type === 'goal_mismatch' ||
+      e.type === 'missing_nodes'
+    );
+
+    if (hasMissingNodes) {
+      console.log('[PHASE 5] Missing required nodes detected - rebuilding workflow from scratch');
+      this.state.phase = 'planning'; // Re-plan completely
+      return;
+    }
+
+    const prompt = `You are a self-healing workflow agent. Fix ALL errors automatically.
+
+USER GOAL: "${goal}"
+
+CURRENT WORKFLOW:
+${JSON.stringify(workflow, null, 2)}
+
+ERRORS TO FIX:
+${JSON.stringify(errors, null, 2)}
+
+REQUIRED NODES (must be present):
+${JSON.stringify(requiredNodes, null, 2)}
+
+PREVIOUS FIXES (from memory):
+${JSON.stringify(memoryFixes, null, 2)}
+
+${this.nodeKnowledge}
+
+Fix ALL errors and return the corrected workflow as JSON:
+{
+  "name": "Workflow name",
+  "nodes": [...],
+  "edges": [...],
+  "fixesApplied": [
+    {
+      "error": "error description",
+      "fix": "what was fixed",
+      "nodeId": "node_id"
+    }
+  ]
+}
+
+CRITICAL: You MUST NOT ask for help. Fix errors automatically using:
+- Reconfigure nodes with correct values
+- Replace nodes if needed
+- Add missing nodes (if any are missing from required nodes list)
+- Fix connections
+- Add error handling/retries
+- Add fallback logic
+- Ensure ALL required nodes from the list above are present in the workflow`;
+
+    const messages: LLMMessage[] = [
+      { role: 'system', content: 'You are a self-healing agent. Fix ALL errors automatically. Never ask for help. Always respond with valid JSON only.' },
+      { role: 'user', content: prompt },
+    ];
+
+    const response = await this.callLLMWithFallback(messages, {
+      temperature: 0.3,
+      phase: 'healing',
+    });
+
+    let fixedWorkflowText = response.content.trim();
+    if (fixedWorkflowText.includes('```json')) {
+      fixedWorkflowText = fixedWorkflowText.split('```json')[1].split('```')[0].trim();
+    } else if (fixedWorkflowText.includes('```')) {
+      fixedWorkflowText = fixedWorkflowText.split('```')[1].split('```')[0].trim();
+    }
+
+    const fixedWorkflow = JSON.parse(fixedWorkflowText);
+
+    // Apply programmatic fixes
+    this.state.workflow = validateAndFixWorkflow({
+      name: fixedWorkflow.name || workflow.name,
+      nodes: fixedWorkflow.nodes || workflow.nodes,
+      edges: fixedWorkflow.edges || workflow.edges,
+    });
+
+    // CRITICAL: Verify required nodes are still present after fixing
+    const actualNodeTypes = this.state.workflow.nodes?.map((n: any) => n.type) || [];
+    const missingNodes = requiredNodes.filter((req: string) => !actualNodeTypes.includes(req));
+
+    if (missingNodes.length > 0) {
+      console.error(`[PHASE 5] After fixing, still missing nodes: ${missingNodes.join(', ')}`);
+      this.state.errors.push({
+        type: 'missing_required_nodes',
+        message: `After self-healing, workflow still missing required nodes: ${missingNodes.join(', ')}`,
+        fix: `Add the following nodes: ${missingNodes.join(', ')}`,
+      });
+      // Re-plan completely
+      this.state.phase = 'planning';
+      return;
+    }
+
+    // Clear errors and re-validate
+    this.state.errors = [];
+    console.log('[PHASE 5] Self-healing complete, re-validating...');
+    this.state.phase = 'validation';
+  }
+
+  /**
+   * PHASE 6: GOAL VERIFICATION
+   * Verify final output matches USER_GOAL exactly
+   */
+  private async phase6_GoalVerification(): Promise<boolean> {
+    console.log('[PHASE 6] Verifying goal achievement...');
+
+    const workflow = this.state.workflow;
+    const goal = this.state.goal;
+    const analysis = this.state.analysis;
+
+    // CRITICAL: Programmatic validation first - check if required nodes are present
+    const programmaticCheck = this.verifyGoalProgrammatically(goal, workflow);
+    if (!programmaticCheck.passed) {
+      console.log(`[PHASE 6] Programmatic check FAILED: ${programmaticCheck.reason}`);
+      this.state.errors.push({
+        type: 'goal_mismatch',
+        message: programmaticCheck.reason,
+        fix: programmaticCheck.fix,
+      });
+      this.state.phase = 'planning'; // Re-plan
+      return false;
+    }
+
+    const prompt = `You are a goal verification agent. Verify if the workflow achieves the user's goal.
+
+USER GOAL: "${goal}"
+
+EXPECTED (from analysis):
+${JSON.stringify(analysis, null, 2)}
+
+ACTUAL WORKFLOW:
+${JSON.stringify(workflow, null, 2)}
+
+${this.nodeKnowledge}
+
+PROGRAMMATIC CHECK RESULTS:
+${JSON.stringify(programmaticCheck, null, 2)}
+
+Verify if the workflow achieves 100% of the goal. Respond with JSON:
+{
+  "goalAchieved": true/false,
+  "completionPercentage": 0-100,
+  "missingRequirements": ["list of unmet requirements"],
+  "missingNodes": ["list of missing node types"],
+  "verificationDetails": "Detailed explanation of why goal is/isn't met"
+}
+
+Goal is achieved ONLY if:
+- All required inputs are handled
+- All expected outputs are produced
+- All constraints are satisfied
+- Workflow is executable end-to-end
+- No runtime errors are possible
+- ALL mentioned services/tools have corresponding nodes in the workflow`;
+
+    const messages: LLMMessage[] = [
+      { role: 'system', content: 'You are a strict goal verification agent. Be precise. If workflow is missing required nodes, goal is NOT achieved. Always respond with valid JSON only.' },
+      { role: 'user', content: prompt },
+    ];
+
+    const response = await this.callLLMWithFallback(messages, {
+      temperature: 0.2,
+      phase: 'verification',
+    });
+
+    let verificationText = response.content.trim();
+    if (verificationText.includes('```json')) {
+      verificationText = verificationText.split('```json')[1].split('```')[0].trim();
+    } else if (verificationText.includes('```')) {
+      verificationText = verificationText.split('```')[1].split('```')[0].trim();
+    }
+
+    const verification = JSON.parse(verificationText);
+
+    // CRITICAL: If AI says goal achieved but programmatic check found missing nodes, fail
+    if (verification.missingNodes && verification.missingNodes.length > 0) {
+      console.log(`[PHASE 6] Goal verification FAILED: Missing nodes: ${verification.missingNodes.join(', ')}`);
+      this.state.errors.push({
+        type: 'missing_nodes',
+        message: `Workflow is missing required nodes: ${verification.missingNodes.join(', ')}`,
+        fix: `Add the following nodes: ${verification.missingNodes.join(', ')}`,
+      });
+      this.state.phase = 'planning';
+      return false;
+    }
+
+    if (verification.goalAchieved && verification.completionPercentage >= 100) {
+      console.log('[PHASE 6] Goal verification PASSED: 100% completion');
+      this.state.phase = 'learning';
+      return true;
+    } else {
+      console.log(`[PHASE 6] Goal verification FAILED: ${verification.completionPercentage}% completion`);
+      console.log(`Missing: ${verification.missingRequirements?.join(', ')}`);
+      this.state.errors.push({
+        type: 'goal_incomplete',
+        message: `Goal only ${verification.completionPercentage}% complete: ${verification.missingRequirements?.join(', ')}`,
+        fix: `Address missing requirements: ${verification.missingRequirements?.join(', ')}`,
+      });
+      this.state.phase = 'planning'; // Re-plan to address missing requirements
+      return false;
+    }
+  }
+
+  /**
+   * Programmatic goal verification - checks if required nodes are present
+   */
+  private verifyGoalProgrammatically(goal: string, workflow: any): { passed: boolean; reason: string; fix: string } {
+    const goalLower = goal.toLowerCase();
+    const nodeTypes = workflow.nodes?.map((n: any) => n.type || n.data?.type) || [];
+
+    // 🚨 CRITICAL: Check for explicitly mentioned nodes in "Nodes Used:" section FIRST
+    const nodesUsedMatch = goal.match(/nodes?\s+used[:\s]+([^\n]+)/i);
+    if (nodesUsedMatch) {
+      const nodesUsedText = nodesUsedMatch[1].trim();
+      const explicitNodes = nodesUsedText.split(/[,\n]/).map(n => n.trim().toLowerCase()).filter(n => n.length > 0);
+
+      // Check for Datadog
+      if (explicitNodes.some(n => n.includes('datadog') || n.includes('data dog'))) {
+        if (!nodeTypes.includes('datadog')) {
+          return {
+            passed: false,
+            reason: 'User explicitly mentioned "Datadog" in "Nodes Used:" section but workflow has no datadog node',
+            fix: 'Add datadog node with appropriate operation (query_metrics, create_event, etc.)',
+          };
+        }
+      }
+
+      // Check for If/Else
+      if (explicitNodes.some(n => n === 'if' || n.includes('if') || n.includes('else') || n.includes('conditional'))) {
+        if (!nodeTypes.includes('if_else')) {
+          return {
+            passed: false,
+            reason: 'User explicitly mentioned "If" in "Nodes Used:" section but workflow has no if_else node',
+            fix: 'Add if_else node for conditional logic with both true and false output edges',
+          };
+        }
+      }
+
+      // Check for Slack
+      if (explicitNodes.some(n => n.includes('slack'))) {
+        if (!nodeTypes.includes('slack_webhook') && !nodeTypes.includes('slack_message')) {
+          return {
+            passed: false,
+            reason: 'User explicitly mentioned "Slack" in "Nodes Used:" section but workflow has no slack node',
+            fix: 'Add slack_webhook or slack_message node',
+          };
+        }
+      }
+    }
+
+    // 🚨 CRITICAL: Check for Form node (highest priority)
+    const formKeywords = [
+      'form', 'create a form', 'form data', 'user data', 'collect data', 'collect user data',
+      'name', 'email', 'mobile', 'phone', 'contact', 'registration', 'survey', 'feedback',
+      'submission', 'user input', 'input from users', 'contact form', 'registration form',
+      'feedback form', 'data collection', 'take the user data', 'user information',
+      'gather data', 'collect information', 'user submission'
+    ];
+
+    const requiresFormNode = formKeywords.some(keyword => goalLower.includes(keyword));
+
+    if (requiresFormNode && !nodeTypes.includes('form')) {
+      return {
+        passed: false,
+        reason: `User mentioned form-related keywords (${formKeywords.filter(k => goalLower.includes(k)).join(', ')}) but workflow has no form node. Form node is REQUIRED.`,
+        fix: 'Replace manual_trigger with form node and configure form fields (name, email, mobile, etc.)',
+      };
+    }
+
+    // If form node is required but manual_trigger is present, that's wrong
+    if (requiresFormNode && nodeTypes.includes('manual_trigger')) {
+      return {
+        passed: false,
+        reason: 'User requires form node but workflow uses manual_trigger. Form node must be used instead.',
+        fix: 'Replace manual_trigger with form node',
+      };
+    }
+
+    // Check for Google Sheets
+    if (goalLower.includes('google sheet') || goalLower.includes('sheets')) {
+      if (!nodeTypes.includes('google_sheets')) {
+        return {
+          passed: false,
+          reason: 'User mentioned "google sheets" but workflow has no google_sheets node',
+          fix: 'Add google_sheets node with operation: "read"',
+        };
+      }
+    }
+
+    // Check for Google Doc/Documents
+    if (goalLower.includes('google doc') || goalLower.includes('document')) {
+      if (!nodeTypes.includes('google_doc')) {
+        return {
+          passed: false,
+          reason: 'User mentioned "google doc" or "document" but workflow has no google_doc node',
+          fix: 'Add google_doc node with operation: "read"',
+        };
+      }
+    }
+
+    // Check for Gmail/Email
+    if (goalLower.includes('gmail') || goalLower.includes('email') || goalLower.includes('send email')) {
+      if (!nodeTypes.includes('google_gmail')) {
+        return {
+          passed: false,
+          reason: 'User mentioned "gmail" or "email" but workflow has no google_gmail node',
+          fix: 'Add google_gmail node with operation: "send"',
+        };
+      }
+    }
+
+    // Check for Slack
+    if (goalLower.includes('slack')) {
+      if (!nodeTypes.includes('slack_webhook') && !nodeTypes.includes('slack_message')) {
+        return {
+          passed: false,
+          reason: 'User mentioned "slack" but workflow has no slack_webhook or slack_message node',
+          fix: 'Add slack_webhook or slack_message node',
+        };
+      }
+    }
+
+    // Check for Datadog (monitoring/logs)
+    if (goalLower.includes('datadog') || goalLower.includes('data dog') || goalLower.includes('monitor logs') || goalLower.includes('log monitoring')) {
+      if (!nodeTypes.includes('datadog')) {
+        return {
+          passed: false,
+          reason: 'User mentioned "datadog" or "monitoring logs" but workflow has no datadog node',
+          fix: 'Add datadog node with appropriate operation (query_metrics, create_event, etc.)',
+        };
+      }
+    }
+
+    // Check for If/Else logic (conditional)
+    if (goalLower.includes('if') || goalLower.includes('else') || goalLower.includes('conditional') || goalLower.includes('threshold') || goalLower.includes('exceed')) {
+      if (!nodeTypes.includes('if_else')) {
+        // This is a warning, not always required - but if user explicitly mentioned it, it's required
+        const nodesUsedMatch = goal.match(/nodes?\s+used[:\s]+([^\n]+)/i);
+        if (nodesUsedMatch) {
+          const nodesUsedText = nodesUsedMatch[1].toLowerCase();
+          if (nodesUsedText.includes('if') || nodesUsedText.includes('else')) {
+            return {
+              passed: false,
+              reason: 'User explicitly mentioned "If" in "Nodes Used:" section but workflow has no if_else node',
+              fix: 'Add if_else node for conditional logic with both true and false output edges',
+            };
+          }
+        }
+      }
+    }
+
+    // Check for JavaScript node when Google Sheets is present (needed to parse data)
+    if (nodeTypes.includes('google_sheets') && !nodeTypes.includes('javascript')) {
+      return {
+        passed: false,
+        reason: 'Workflow has google_sheets but missing javascript node to parse the array-of-arrays format',
+        fix: 'Add javascript node after google_sheets to parse the data format',
+      };
+    }
+
+    // Check if JavaScript nodes have proper code that returns formatted text
+    if (nodeTypes.includes('javascript')) {
+      const jsNodes = workflow.nodes?.filter((n: any) => n.type === 'javascript') || [];
+      for (const jsNode of jsNodes) {
+        const code = jsNode.config?.code || '';
+        const hasReturnContent = code.includes('content:') || code.includes('"content"') || code.includes("'content'");
+        const hasReturnText = code.includes('text:') || code.includes('"text"') || code.includes("'text'");
+        if (!hasReturnContent && !hasReturnText) {
+          return {
+            passed: false,
+            reason: `JavaScript node ${jsNode.id} does not return formatted text (content/text/body fields)`,
+            fix: 'Update JavaScript code to return {content: "formatted text", text: "formatted text", body: "formatted text"}',
+          };
+        }
+      }
+    }
+
+    // Check if output nodes use correct template variables
+    const outputNodes = workflow.nodes?.filter((n: any) =>
+      ['google_gmail', 'slack_webhook', 'slack_message'].includes(n.type)
+    ) || [];
+    for (const outputNode of outputNodes) {
+      const body = outputNode.config?.body || outputNode.config?.text || '';
+      const hasTemplateVar = body.includes('{{input.content}}') ||
+        body.includes('{{input.content}}') ||
+        body.includes('{{input.text}}') ||
+        body.includes('{{input.body}}');
+      if (!hasTemplateVar && body.trim() !== '') {
+        // This is a warning, not a failure - but we should fix it
+        console.warn(`[VERIFICATION] Output node ${outputNode.id} may not be using template variables correctly`);
+      }
+    }
+
+    // Check if workflow has output nodes when user wants to "send" data
+    if (goalLower.includes('send') || goalLower.includes('send to')) {
+      const hasOutput = nodeTypes.some((type: string) =>
+        ['google_gmail', 'slack_webhook', 'slack_message', 'discord_webhook', 'http_post'].includes(type)
+      );
+      if (!hasOutput) {
+        return {
+          passed: false,
+          reason: 'User wants to "send" data but workflow has no output node (gmail, slack, etc.)',
+          fix: 'Add output node (google_gmail, slack_webhook, etc.) to send the data',
+        };
+      }
+    }
+
+    // Check if workflow only has trigger and log (basic fallback) - this is wrong
+    if (nodeTypes.length <= 2 && nodeTypes.includes('manual_trigger') && nodeTypes.includes('log_output')) {
+      return {
+        passed: false,
+        reason: 'Workflow only has trigger and log_output - this is a fallback, not the actual workflow',
+        fix: 'Generate the complete workflow with all required nodes based on user goal',
+      };
+    }
+
+    return { passed: true, reason: 'All required nodes present', fix: '' };
+  }
+
+
+  /**
+   * PHASE 7: LEARNING & MEMORY UPDATE
+   * Store successful patterns and learn from the experience
+   */
+  private async phase7_LearningAndMemoryUpdate(): Promise<void> {
+    console.log('[PHASE 7] Updating learning memory...');
+
+    if (!this.config.enableLearning) {
+      return;
+    }
+
+    const workflow = this.state.workflow;
+    const goal = this.state.goal;
+    const nodeTypes = workflow.nodes.map((n: any) => n.type);
+
+    // Store successful pattern
+    this.state.memory.successfulPatterns.push({
+      pattern: goal,
+      workflow: workflow,
+      timestamp: Date.now(),
+    });
+
+    // Store node combination
+    this.state.memory.nodeCombinations.push({
+      nodes: nodeTypes,
+      success: true,
+      timestamp: Date.now(),
+    });
+
+    // Store error fixes if any were applied
+    if (this.state.errors.length > 0) {
+      this.state.errors.forEach(error => {
+        this.state.memory.errorFixes.push({
+          error: error.message,
+          fix: error.fix,
+          timestamp: Date.now(),
+        });
+      });
+    }
+
+    // Keep only recent memory (last 100 entries per category)
+    this.state.memory.successfulPatterns = this.state.memory.successfulPatterns.slice(-100);
+    this.state.memory.errorFixes = this.state.memory.errorFixes.slice(-100);
+    this.state.memory.nodeCombinations = this.state.memory.nodeCombinations.slice(-100);
+
+    console.log('[PHASE 7] Memory updated');
+  }
+
+  /**
+   * Helper: Build memory context for planning
+   */
+  private buildMemoryContext(): string {
+    if (!this.config.enableLearning || this.state.memory.successfulPatterns.length === 0) {
+      return '';
+    }
+
+    const recentPatterns = this.state.memory.successfulPatterns.slice(-5);
+    const recentFixes = this.state.memory.errorFixes.slice(-5);
+
+    return `
+LEARNING MEMORY (for reference):
+Recent successful patterns:
+${JSON.stringify(recentPatterns, null, 2)}
+
+Recent error fixes:
+${JSON.stringify(recentFixes, null, 2)}
+`;
+  }
+
+  /**
+   * Helper: Find fixes from memory for similar errors
+   */
+  private findMemoryFixes(errors: Array<{ type: string; message: string; fix: string }>): Array<any> {
+    if (!this.config.enableLearning) {
+      return [];
+    }
+
+    const fixes: Array<any> = [];
+    errors.forEach(error => {
+      const similarFix = this.state.memory.errorFixes.find(
+        f => f.error.toLowerCase().includes(error.type.toLowerCase()) ||
+          error.message.toLowerCase().includes(f.error.toLowerCase())
+      );
+      if (similarFix) {
+        fixes.push(similarFix);
+      }
+    });
+
+    return fixes;
+  }
+
+  /**
+   * Helper: Programmatic validation
+   */
+  private validateProgrammatically(workflow: any): Array<{ type: string; message: string; fix: string }> {
+    const errors: Array<{ type: string; message: string; fix: string }> = [];
+
+    if (!workflow.nodes || !Array.isArray(workflow.nodes) || workflow.nodes.length === 0) {
+      errors.push({
+        type: 'structure',
+        message: 'Workflow has no nodes',
+        fix: 'Add at least one trigger node',
+      });
+    }
+
+    if (!workflow.edges || !Array.isArray(workflow.edges)) {
+      errors.push({
+        type: 'structure',
+        message: 'Workflow has no edges',
+        fix: 'Add edges to connect nodes',
+      });
+    }
+
+    // Check for trigger node
+    const hasTrigger = workflow.nodes?.some((n: any) =>
+      ['manual_trigger', 'webhook', 'schedule', 'chat_trigger', 'interval', 'workflow_trigger'].includes(n.type)
+    );
+    if (!hasTrigger) {
+      errors.push({
+        type: 'structure',
+        message: 'Workflow missing trigger node',
+        fix: 'Add a trigger node (manual_trigger, webhook, schedule, etc.)',
+      });
+    }
+
+    // CRITICAL: Check for any invalid email node types - only google_gmail is valid
+    workflow.nodes?.forEach((node: any) => {
+      if (node.type === 'email_resend' || (node.type.includes('email') && node.type !== 'google_gmail')) {
+        errors.push({
+          type: 'email_node',
+          message: `Node ${node.id} uses invalid email node type "${node.type}". Must use google_gmail instead.`,
+          fix: 'Replace with google_gmail node (operation: send)',
+        });
+      }
+    });
+
+    // Check if_else nodes have both outputs
+    workflow.nodes?.forEach((node: any) => {
+      if (node.type === 'if_else') {
+        const trueEdge = workflow.edges?.find((e: any) => e.source === node.id && e.sourceHandle === 'true');
+        const falseEdge = workflow.edges?.find((e: any) => e.source === node.id && e.sourceHandle === 'false');
+
+        if (!trueEdge) {
+          errors.push({
+            type: 'if_else',
+            message: `If/Else node ${node.id} missing TRUE output`,
+            fix: 'Add edge from TRUE output handle',
+          });
+        }
+        if (!falseEdge) {
+          errors.push({
+            type: 'if_else',
+            message: `If/Else node ${node.id} missing FALSE output`,
+            fix: 'Add edge from FALSE output handle',
+          });
+        }
+      }
+    });
+
+    return errors;
+  }
+
+  /**
+   * Helper: Generate fallback workflow if all iterations fail
+   * NOTE: This should NEVER be returned - it's only for internal error cases
+   * If this is returned, it means the agent completely failed
+   */
+  private generateFallbackWorkflow(userGoal: string): any {
+    console.error('[AGENT] CRITICAL: Generating fallback workflow - this should not happen!');
+    console.error('[AGENT] This indicates a complete failure of workflow generation.');
+
+    // Don't return fallback - throw error instead
+    throw new Error(`Failed to generate workflow for: "${userGoal}". The autonomous agent was unable to create a valid workflow after all retry attempts. Please check your prompt and try again.`);
+  }
+}
+

@@ -1,0 +1,14 @@
+# Test Tools Requirements
+# All models use local transformers library (no Hugging Face API needed)
+
+torch>=2.0.0
+transformers>=4.30.0
+pillow>=9.0.0
+soundfile>=0.12.0
+librosa>=0.10.0
+numpy>=1.24.0
+
+# Optional: For file processing in text tests
+pypdf>=3.0.0
+python-docx>=1.0.0
+

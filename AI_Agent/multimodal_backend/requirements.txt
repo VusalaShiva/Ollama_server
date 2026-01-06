@@ -1,0 +1,47 @@
+# CtrlChecks Multimodal AI Backend Requirements
+# Python 3.9+
+
+# Web Framework
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0
+pydantic>=2.5.0
+
+# AI/ML Models (Local CPU/GPU)
+torch>=2.0.0
+transformers>=4.35.0
+sentencepiece>=0.1.99
+diffusers>=0.21.0
+accelerate>=0.24.0
+
+# GPU Support (for RTX 4090)
+# Note: Install PyTorch with CUDA separately:
+# pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
+# Make sure torchvision >= 0.10.0 for InterpolationMode support
+bitsandbytes>=0.41.0
+
+# Ollama Client (for local LLM models)
+ollama>=0.1.0
+requests>=2.31.0
+
+# Image Processing
+Pillow>=10.0.0
+
+# Optional: For local model loading (if needed in future)
+# torch==2.1.0
+# transformers==4.35.0
+# sentencepiece==0.1.99
+
+# Note: We use LOCAL Ollama models only - no external API dependencies
+# This keeps everything local, private, and fast
+
+# Audio Processing
+soundfile>=0.12.0
+librosa>=0.10.0
+scipy>=1.10.0
+numpy>=1.24.0
+
+# Environment variable management
+python-dotenv>=1.0.0
+
+# Required for torchvision compatibility
+six>=1.16.0
